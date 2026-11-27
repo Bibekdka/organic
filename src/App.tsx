@@ -14,6 +14,7 @@ import { SettingsPage } from './pages/Settings';
 import { Toaster } from './components/ui/sonner';
 import { toast } from 'sonner';
 import { Button } from './components/ui/button';
+import { ThemeToggle } from './components/ThemeToggle';
 import {
   LogIn,
   TrendingUp,
@@ -99,6 +100,9 @@ function LoginPage() {
       </div>
 
       <div className="flex items-center justify-center p-8 bg-background relative overflow-hidden">
+        <div className="absolute top-4 right-4 z-20">
+          <ThemeToggle />
+        </div>
         <div className="absolute top-0 left-0 w-64 h-64 bg-primary/5 blur-[80px] lg:hidden" />
 
         <motion.div

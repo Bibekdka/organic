@@ -39,6 +39,7 @@ import { downloadPDFFile, printActivityReportHTML, calculateSettlements, getUser
 import { isAdminUser, getLocalDateString } from '@/lib/admin';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { AppSettings } from '@/types';
+import { ThemeToggle } from '@/components/ThemeToggle';
 
 async function getAuthHeaders(includeJsonContentType: boolean = false): Promise<Record<string, string>> {
   const token = await auth.currentUser?.getIdToken();
@@ -1179,6 +1180,18 @@ export function SettingsPage({ onPageChange }: { onPageChange?: (_page: string) 
                  <Button onClick={handleLogout} variant="secondary" className="w-full mt-6 bg-white text-primary hover:bg-neutral-100 font-bold">
                     <LogOut className="w-4 h-4 mr-2" /> Log Out
                  </Button>
+              </CardContent>
+           </Card>
+
+           <Card className="border border-border/60 shadow-sm bg-card">
+              <CardHeader className="pb-3">
+                 <CardTitle className="text-sm font-bold text-foreground">Appearance</CardTitle>
+                 <CardDescription className="text-xs">
+                    Switch between light, dark, or system color mode.
+                 </CardDescription>
+              </CardHeader>
+              <CardContent>
+                 <ThemeToggle variant="segmented" />
               </CardContent>
            </Card>
 
