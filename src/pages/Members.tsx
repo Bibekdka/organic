@@ -68,6 +68,7 @@ import { cn, getUserAttribution } from '@/lib/utils';
 import { isAdminUser, getLocalDateString, getTimeMs } from '@/lib/admin';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { useAuthStore } from '@/store/useAuthStore';
+import { MemberContributionTrends } from '@/components/MemberContributionTrends';
 
 export function MembersPage() {
   const user = useAuthStore(state => state.user);
@@ -837,6 +838,13 @@ export function MembersPage() {
             </Card>
           </div>
 
+          <MemberContributionTrends
+            members={members}
+            expenses={expenses}
+            categoryFilter={categoryFilter}
+            onResetCategory={() => setCategoryFilter('all')}
+          />
+
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
              <div className="md:col-span-2 relative">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
@@ -1533,6 +1541,15 @@ export function MembersPage() {
                           </SelectContent>
                         </Select>
                       </div>
+
+                      <MemberContributionTrends
+                        members={members}
+                        expenses={expenses}
+                        categoryFilter={categoryFilter}
+                        lockedMemberId={selectedMember.id}
+                        compact
+                        onResetCategory={() => setCategoryFilter('all')}
+                      />
 
                       <div className="rounded-xl border border-border/40 overflow-hidden">
                         <Table>
