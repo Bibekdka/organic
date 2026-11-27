@@ -751,11 +751,7 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
         notes: exp.notes || '',
       }));
 
-    return [...loggedInbounds, ...outbound].sort((a, b) => {
-      const timeA = a.date ? new Date(a.date).getTime() : 0;
-      const timeB = b.date ? new Date(b.date).getTime() : 0;
-      return timeB - timeA;
-    });
+    return [...loggedInbounds, ...outbound].sort((a, b) => getTimeMs(b.date) - getTimeMs(a.date));
   }, [stats.allIncomes, stats.allExpenses]);
 
   const targetBudget = globalSettings?.monthlySpentTarget ?? 50000;

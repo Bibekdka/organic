@@ -394,7 +394,7 @@ export function ExpensesPage() {
         description: template.description || 'Recurring Expense Execution',
         amount: Number(template.amount) || 0,
         category: template.category || 'General',
-        paidBy: template.paidBy || '',
+        paidBy: template.paidBy || 'bank',
         splitType: template.splitType || 'equal',
         splits: Array.isArray(template.splits) ? template.splits : [],
         isRecurring: true,

@@ -202,7 +202,7 @@ export function BankPage() {
       }));
 
     const compiled = [...inbound, ...outbound]
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      .sort((a, b) => getTimeMs(b.date) - getTimeMs(a.date));
 
     if (filter === 'inbound') return compiled.filter(t => t.type === 'inbound');
     if (filter === 'outbound') return compiled.filter(t => t.type === 'outbound');
@@ -213,7 +213,7 @@ export function BankPage() {
   const pendingDeposits = React.useMemo(() => {
     return incomes
       .filter(inc => !isBankSubmitted(inc))
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      .sort((a, b) => getTimeMs(b.date) - getTimeMs(a.date));
   }, [incomes]);
 
   const totalShares = React.useMemo(
@@ -284,24 +284,31 @@ export function BankPage() {
       return;
     }
     if (!editingItem) return;
+
+    const trimmedSource = editSource.trim();
+    const trimmedCategory = editCategory.trim();
+    if (!trimmedSource || !trimmedCategory) {
+      toast.error("Description/source and category cannot be empty.");
+      return;
+    }
+
+    const parsedAmount = parseFloat(editAmount);
+    if (isNaN(parsedAmount) || parsedAmount < 0) {
+      toast.error("Please enter a valid positive number for the amount.");
+      return;
+    }
+
     setSavingEdit(true);
 
     try {
-      const parsedAmount = parseFloat(editAmount);
-      if (isNaN(parsedAmount) || parsedAmount < 0) {
-        toast.error("Please enter a valid positive number for the amount.");
-        setSavingEdit(false);
-        return;
-      }
-
       const attr = getUserAttribution();
 
       if (editingItem.type === 'inbound') {
         const updatePayload = {
-          source: editSource,
+          source: trimmedSource,
           amount: parsedAmount,
-          category: editCategory,
-          date: editDate,
+          category: trimmedCategory,
+          date: editDate || getLocalDateString(),
           notes: editNotes,
           submittedToBank: editSubmittedToBank,
           updatedAt: Date.now(),
@@ -310,21 +317,49 @@ export function BankPage() {
           updatedByDevice: attr.device
         };
         await updateDoc(doc(db, 'incomes', editingItem.id), updatePayload);
-        toast.success(`Successfully updated Inbound income "${editSource}"`);
+        toast.success(`Successfully updated Inbound income "${trimmedSource}"`);
       } else {
+        const existingExp = expenses.find(item => item.id === editingItem.id);
+        const prevSplits = Array.isArray(existingExp?.splits) ? existingExp.splits : [];
+        let updatedSplits = prevSplits;
+        if (prevSplits.length > 0) {
+          const prevSum = prevSplits.reduce((s: number, sp: any) => s + (parseFloat(sp.amount) || 0), 0);
+          if (prevSum > 0) {
+            let running = 0;
+            updatedSplits = prevSplits.map((sp: any, idx: number) => {
+              const isLast = idx === prevSplits.length - 1;
+              const nextAmt = isLast
+                ? parseFloat(Math.max(0, parsedAmount - running).toFixed(2))
+                : parseFloat((((parseFloat(sp.amount) || 0) / prevSum) * parsedAmount).toFixed(2));
+              running += nextAmt;
+              return { ...sp, amount: nextAmt };
+            });
+          } else {
+            const perShare = parseFloat((parsedAmount / prevSplits.length).toFixed(2));
+            let running = 0;
+            updatedSplits = prevSplits.map((sp: any, idx: number) => {
+              const isLast = idx === prevSplits.length - 1;
+              const nextAmt = isLast ? parseFloat(Math.max(0, parsedAmount - running).toFixed(2)) : perShare;
+              running += nextAmt;
+              return { ...sp, amount: nextAmt };
+            });
+          }
+        }
+
         const updatePayload = {
-          description: editSource,
+          description: trimmedSource,
           amount: parsedAmount,
-          category: editCategory,
-          date: editDate,
-          paidBy: editPaidBy,
+          category: trimmedCategory,
+          date: editDate || getLocalDateString(),
+          paidBy: editPaidBy || 'bank',
+          splits: updatedSplits,
           updatedAt: Date.now(),
           updatedBy: attr.userId,
           updatedByName: attr.userName,
           updatedByDevice: attr.device
         };
         await updateDoc(doc(db, 'expenses', editingItem.id), updatePayload);
-        toast.success(`Successfully updated Outbound expense "${editSource}"`);
+        toast.success(`Successfully updated Outbound expense "${trimmedSource}"`);
       }
       setEditingItem(null);
     } catch (error) {

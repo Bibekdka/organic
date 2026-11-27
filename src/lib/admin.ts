@@ -1,6 +1,6 @@
 import { User } from '@/types';
 
-export const ADMIN_EMAIL = 'bibekdeka97@gmail.com';
+const ADMIN_EMAIL = 'bibekdeka97@gmail.com';
 
 export function isAdminUser(user: Pick<User, 'email'> | { email?: string | null } | null | undefined): boolean {
   return (user?.email || '').trim().toLowerCase() === ADMIN_EMAIL;

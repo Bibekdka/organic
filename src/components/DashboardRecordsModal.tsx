@@ -34,7 +34,7 @@ import { db } from '@/lib/firebase';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { toast } from 'sonner';
 import { cn, getUserAttribution } from '@/lib/utils';
-import { getLocalDateString } from '@/lib/admin';
+import { getLocalDateString, getTimeMs } from '@/lib/admin';
 
 export type RecordTabType = 'bank_balance' | 'pending_deposits' | 'total_spent' | 'total_income' | 'cashflow' | 'members';
 
@@ -139,7 +139,7 @@ export function DashboardRecordsModal({
           raw: exp
         }));
 
-      return [...inbounds, ...outbounds].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      return [...inbounds, ...outbounds].sort((a, b) => getTimeMs(b.date) - getTimeMs(a.date));
     }
 
     if (activeTab === 'pending_deposits') {
@@ -158,7 +158,7 @@ export function DashboardRecordsModal({
           createdByName: inc.createdByName || 'System',
           raw: inc
         }))
-        .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        .sort((a, b) => getTimeMs(b.date) - getTimeMs(a.date));
     }
 
     if (activeTab === 'total_spent') {
@@ -177,7 +177,7 @@ export function DashboardRecordsModal({
           createdByName: exp.createdByName || 'System',
           raw: exp
         }))
-        .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        .sort((a, b) => getTimeMs(b.date) - getTimeMs(a.date));
     }
 
     if (activeTab === 'total_income') {
@@ -195,7 +195,7 @@ export function DashboardRecordsModal({
           createdByName: inc.createdByName || 'System',
           raw: inc
         }))
-        .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        .sort((a, b) => getTimeMs(b.date) - getTimeMs(a.date));
     }
 
     if (activeTab === 'cashflow') {
@@ -227,7 +227,7 @@ export function DashboardRecordsModal({
         raw: exp
       }));
 
-      return [...inbounds, ...outbounds].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      return [...inbounds, ...outbounds].sort((a, b) => getTimeMs(b.date) - getTimeMs(a.date));
     }
 
     if (activeTab === 'members') {
@@ -273,7 +273,7 @@ export function DashboardRecordsModal({
 
   // Totals calculations
   const totalAmount = React.useMemo(() => {
-    if (activeTab === 'bank_balance') {
+    if (activeTab === 'bank_balance' || activeTab === 'cashflow') {
       const inSum = records.filter(r => r.type === 'inbound').reduce((sum, r) => sum + r.amount, 0);
       const outSum = records.filter(r => r.type === 'outbound').reduce((sum, r) => sum + r.amount, 0);
       return inSum - outSum;
@@ -306,6 +306,12 @@ export function DashboardRecordsModal({
   // Handle Save Edit
   const handleSaveEdit = async () => {
     if (!isAdmin || !editingItem) return;
+    const trimmedTitle = editForm.title.trim();
+    const trimmedCategory = editForm.category.trim();
+    if (!trimmedTitle || !trimmedCategory) {
+      toast.error("Title and category cannot be empty.");
+      return;
+    }
     const parsedAmount = parseFloat(editForm.amount);
     if (isNaN(parsedAmount) || parsedAmount < 0) {
       toast.error("Please enter a valid positive amount.");
@@ -317,10 +323,10 @@ export function DashboardRecordsModal({
       const attr = getUserAttribution();
       if (editingItem.collectionName === 'incomes') {
         const updatePayload = {
-          source: editForm.title,
+          source: trimmedTitle,
           amount: parsedAmount,
-          category: editForm.category,
-          date: editForm.date,
+          category: trimmedCategory,
+          date: editForm.date || getLocalDateString(),
           notes: editForm.notes,
           submittedToBank: editForm.submittedToBank,
           updatedAt: Date.now(),
@@ -329,21 +335,48 @@ export function DashboardRecordsModal({
           updatedByDevice: attr.device
         };
         await updateDoc(doc(db, 'incomes', editingItem.id), updatePayload);
-        toast.success(`Updated income record "${editForm.title}"`);
+        toast.success(`Updated income record "${trimmedTitle}"`);
       } else if (editingItem.collectionName === 'expenses') {
+        const prevSplits = Array.isArray(editingItem.data?.splits) ? editingItem.data.splits : [];
+        let updatedSplits = prevSplits;
+        if (prevSplits.length > 0) {
+          const prevSum = prevSplits.reduce((s: number, sp: any) => s + (parseFloat(sp.amount) || 0), 0);
+          if (prevSum > 0) {
+            let running = 0;
+            updatedSplits = prevSplits.map((sp: any, idx: number) => {
+              const isLast = idx === prevSplits.length - 1;
+              const nextAmt = isLast
+                ? parseFloat(Math.max(0, parsedAmount - running).toFixed(2))
+                : parseFloat((((parseFloat(sp.amount) || 0) / prevSum) * parsedAmount).toFixed(2));
+              running += nextAmt;
+              return { ...sp, amount: nextAmt };
+            });
+          } else {
+            const perShare = parseFloat((parsedAmount / prevSplits.length).toFixed(2));
+            let running = 0;
+            updatedSplits = prevSplits.map((sp: any, idx: number) => {
+              const isLast = idx === prevSplits.length - 1;
+              const nextAmt = isLast ? parseFloat(Math.max(0, parsedAmount - running).toFixed(2)) : perShare;
+              running += nextAmt;
+              return { ...sp, amount: nextAmt };
+            });
+          }
+        }
+
         const updatePayload = {
-          description: editForm.title,
+          description: trimmedTitle,
           amount: parsedAmount,
-          category: editForm.category,
-          date: editForm.date,
-          paidBy: editForm.paidBy,
+          category: trimmedCategory,
+          date: editForm.date || getLocalDateString(),
+          paidBy: editForm.paidBy || 'bank',
+          splits: updatedSplits,
           updatedAt: Date.now(),
           updatedBy: user?.uid || 'Admin',
           updatedByName: user?.displayName || user?.email || 'Admin',
           updatedByDevice: attr.device
         };
         await updateDoc(doc(db, 'expenses', editingItem.id), updatePayload);
-        toast.success(`Updated expense record "${editForm.title}"`);
+        toast.success(`Updated expense record "${trimmedTitle}"`);
       }
       setEditingItem(null);
     } catch (error) {
@@ -496,9 +529,11 @@ export function DashboardRecordsModal({
               </span>
               <span className={cn(
                 "text-base font-black font-mono tracking-tight",
-                activeTab === 'total_spent' ? "text-rose-500" : "text-emerald-500"
+                activeTab === 'total_spent' || totalAmount < 0 ? "text-rose-500" : "text-emerald-500"
               )}>
-                {activeTab === 'members' ? `${totalAmount} Shares` : `₹${totalAmount.toLocaleString()}`}
+                {activeTab === 'members'
+                  ? `${totalAmount} Shares`
+                  : `${totalAmount < 0 ? '-' : ''}₹${Math.abs(totalAmount).toLocaleString()}`}
               </span>
             </div>
           </div>
