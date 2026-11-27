@@ -724,7 +724,7 @@ async function startServer() {
   });
 
   app.post("/api/gemini/insights", requireAuth, async (req, res) => {
-    const { expenses } = req.body ?? {};
+    const { expenses, monthlyTarget, totalIncomes } = req.body ?? {};
     if (!expenses || !Array.isArray(expenses)) {
       return res.status(400).json({ error: "Invalid expenses data. Must be an array." });
     }
@@ -737,7 +737,7 @@ async function startServer() {
       return res.status(503).json({ error: "AI insights service is not configured on the server." });
     }
 
-    const sanitizedExpenses = expenses.slice(0, 50).map((e: any) => ({
+    const sanitizedExpenses = expenses.slice(0, 80).map((e: any) => ({
       description: String(e?.description || "").slice(0, 200),
       amount: Number(e?.amount) || 0,
       category: String(e?.category || "General").slice(0, 80),
@@ -745,12 +745,21 @@ async function startServer() {
       paidBy: String(e?.paidBy || "").slice(0, 80),
     }));
 
+    const contextLines: string[] = [];
+    if (typeof monthlyTarget === "number" && Number.isFinite(monthlyTarget) && monthlyTarget > 0) {
+      contextLines.push(`Monthly Budget Target: ₹${monthlyTarget}`);
+    }
+    if (typeof totalIncomes === "number" && Number.isFinite(totalIncomes) && totalIncomes >= 0) {
+      contextLines.push(`Total Recorded Incomes: ₹${totalIncomes}`);
+    }
+
     try {
       const response = await callWithBackoff(() =>
         ai!.models.generateContent({
           model: "gemini-4-hydrogen",
           contents: [
-            "Analyze the following cooperative organization expenses (currency is INR ₹) and provide 3 to 4 concise, actionable insights about spending patterns, category concentration, cost optimization, and financial controls.",
+            "Analyze the following cooperative organization expenses (currency is INR ₹) and provide 3 to 4 concise, data-backed insights covering month-over-month variance, top category concentration, budget pacing, and concrete cost control recommendations.",
+            ...(contextLines.length > 0 ? [contextLines.join(" | ")] : []),
             `Expenses:\n${JSON.stringify(sanitizedExpenses)}`,
           ].join("\n\n"),
           config: {

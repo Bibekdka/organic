@@ -1,6 +1,9 @@
 import { auth } from '@/lib/firebase';
 
-export async function getSpendingInsights(expenses: any[]): Promise<string[]> {
+export async function getSpendingInsights(
+  expenses: any[],
+  options?: { monthlyTarget?: number; totalIncomes?: number }
+): Promise<string[]> {
   if (!Array.isArray(expenses) || expenses.length === 0) {
     return [];
   }
@@ -14,7 +17,11 @@ export async function getSpendingInsights(expenses: any[]): Promise<string[]> {
       'Content-Type': 'application/json',
       ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
     },
-    body: JSON.stringify({ expenses }),
+    body: JSON.stringify({
+      expenses,
+      ...(options?.monthlyTarget !== undefined ? { monthlyTarget: options.monthlyTarget } : {}),
+      ...(options?.totalIncomes !== undefined ? { totalIncomes: options.totalIncomes } : {}),
+    }),
   });
 
   if (!response.ok) {
