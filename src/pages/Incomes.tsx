@@ -29,6 +29,7 @@ import {
 import { db } from '@/lib/firebase';
 import { Income } from '@/types';
 import { cn, getUserAttribution, downloadPDFFile } from '@/lib/utils';
+import { isAdminUser, getLocalDateString, getMonthStartEnd } from '@/lib/admin';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -49,6 +50,16 @@ import {
   DialogFooter,
   DialogDescription
 } from '@/components/ui/dialog';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
 import { 
@@ -72,16 +83,18 @@ export function IncomesPage() {
   const [incomes, setIncomes] = React.useState<Income[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [searchTerm, setSearchTerm] = React.useState('');
+  const [categoryFilter, setCategoryFilter] = React.useState('all');
   const [isAddOpen, setIsAddOpen] = React.useState(false);
+  const [incomeToDelete, setIncomeToDelete] = React.useState<string | null>(null);
   const user = useAuthStore(state => state.user);
-  const isAdmin = user?.email === 'bibekdeka97@gmail.com';
+  const isAdmin = isAdminUser(user);
 
   // Form state
   const [editingIncome, setEditingIncome] = React.useState<Income | null>(null);
   const [source, setSource] = React.useState('');
   const [amount, setAmount] = React.useState('');
   const [category, setCategory] = React.useState('Sales');
-  const [date, setDate] = React.useState(new Date().toISOString().split('T')[0]);
+  const [date, setDate] = React.useState(() => getLocalDateString());
   const [notes, setNotes] = React.useState('');
   const [isSubmitting, setIsSubmitting] = React.useState(false);
   const [submittedToBank, setSubmittedToBank] = React.useState<'yes' | 'no'>('yes');
@@ -119,7 +132,8 @@ export function IncomesPage() {
           ...incomeData,
           updatedAt: Date.now(),
           updatedBy: attr.userId,
-          updatedByName: attr.userName
+          updatedByName: attr.userName,
+          updatedByDevice: attr.device
         });
         toast.success('Income record updated successfully');
       } else {
@@ -146,34 +160,56 @@ export function IncomesPage() {
     setSource('');
     setAmount('');
     setCategory('Sales');
-    setDate(new Date().toISOString().split('T')[0]);
+    setDate(getLocalDateString());
     setNotes('');
     setSubmittedToBank('yes');
   };
 
-  const deleteIncome = async (id: string) => {
+  const confirmDeleteIncome = async () => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
+      toast.error("Permission Denied: Only administrators can perform this action");
       return;
     }
-    if (!window.confirm('Delete this record?')) return;
+    if (!incomeToDelete) return;
     try {
-      await deleteDoc(doc(db, 'incomes', id));
+      await deleteDoc(doc(db, 'incomes', incomeToDelete));
       toast.success('Record deleted');
+      setIncomeToDelete(null);
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `incomes/${id}`);
+      handleFirestoreError(error, OperationType.DELETE, `incomes/${incomeToDelete}`);
     }
   };
 
-  const totalIncome = incomes.reduce((sum, inc) => sum + inc.amount, 0);
-  const amountToBeDeposited = incomes
-    .filter(inc => inc.submittedToBank === false || inc.submittedToBank === 'no')
-    .reduce((sum, inc) => sum + inc.amount, 0);
+  const availableCategories = React.useMemo(() => {
+    const set = new Set<string>(INCOME_CATEGORIES);
+    incomes.forEach(inc => {
+      if (inc.category) set.add(inc.category);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [incomes]);
 
-  const filteredIncomes = incomes.filter(inc => 
-    inc.source.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    inc.category.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  const isPendingBank = (inc: Income) => {
+    const val = inc.submittedToBank as unknown;
+    return val === false || val === 'no';
+  };
+
+  const totalIncome = incomes.reduce((sum, inc) => sum + (Number(inc.amount) || 0), 0);
+  const amountToBeDeposited = incomes
+    .filter(isPendingBank)
+    .reduce((sum, inc) => sum + (Number(inc.amount) || 0), 0);
+
+  const { start: monthStart, end: monthEnd } = getMonthStartEnd();
+  const thisMonthIncome = incomes
+    .filter(inc => inc.date && inc.date >= monthStart && inc.date <= monthEnd)
+    .reduce((sum, inc) => sum + (Number(inc.amount) || 0), 0);
+
+  const filteredIncomes = incomes.filter(inc => {
+    const matchesSearch =
+      (inc.source || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (inc.category || '').toLowerCase().includes(searchTerm.toLowerCase());
+    const matchesCategory = categoryFilter === 'all' || inc.category === categoryFilter;
+    return matchesSearch && matchesCategory;
+  });
 
   const handleExportPDF = () => {
     if (filteredIncomes.length === 0) {
@@ -191,7 +227,7 @@ export function IncomesPage() {
       `₹${inc.amount.toLocaleString()}`,
       inc.date,
       inc.category,
-      inc.submittedToBank === false ? 'Offline Cash' : 'Submitted to Bank',
+      isPendingBank(inc) ? 'Offline Cash' : 'Submitted to Bank',
       inc.notes || 'No description'
     ]);
 
@@ -200,10 +236,10 @@ export function IncomesPage() {
       body: tableData,
       startY: 35,
       theme: 'grid',
-      headStyles: { fillColor: [16, 185, 129] } // emerald-500 equivalent color
+      headStyles: { fillColor: [16, 185, 129] }
     });
 
-    const reportName = `incomes_${new Date().toISOString().split('T')[0]}.pdf`;
+    const reportName = `incomes_${getLocalDateString()}.pdf`;
     downloadPDFFile(doc, reportName);
   };
 
@@ -217,12 +253,12 @@ export function IncomesPage() {
       Amount: inc.amount,
       Date: inc.date,
       Category: inc.category,
-      'Submitted to Bank': inc.submittedToBank === false ? 'No (Offline Cash)' : 'Yes',
+      'Submitted to Bank': isPendingBank(inc) ? 'No (Offline Cash)' : 'Yes',
       Notes: inc.notes || ''
     })));
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Incomes");
-    XLSX.writeFile(wb, `incomes_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.writeFile(wb, `incomes_${getLocalDateString()}.xlsx`);
   };
 
   return (
@@ -292,11 +328,7 @@ export function IncomesPage() {
           <div className="mt-8">
             <p className="text-muted-foreground text-xs font-black uppercase tracking-widest">This Month</p>
             <h2 className="text-4xl font-black mt-2 text-foreground">
-              ₹{incomes.filter(inc => {
-                const d = new Date(inc.date);
-                const now = new Date();
-                return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
-              }).reduce((sum, inc) => sum + inc.amount, 0).toLocaleString()}
+              ₹{thisMonthIncome.toLocaleString()}
             </h2>
           </div>
         </div>
@@ -314,7 +346,7 @@ export function IncomesPage() {
         </div>
       </div>
 
-      <div className="flex items-center gap-4">
+      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-4">
         <div className="relative flex-1">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
           <Input 
@@ -324,9 +356,20 @@ export function IncomesPage() {
             onChange={(e) => setSearchTerm(e.target.value)}
           />
         </div>
-        <Button variant="outline" className="h-11 bg-card border-none shadow-sm text-foreground">
-          <Filter className="w-4 h-4 mr-2" /> Categories
-        </Button>
+        <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+          <SelectTrigger className="w-full sm:w-[210px] h-11 bg-card border-none shadow-sm text-foreground font-bold">
+            <div className="flex items-center gap-2">
+              <Filter className="w-4 h-4 text-muted-foreground" />
+              <SelectValue placeholder="All Categories" />
+            </div>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all" className="font-bold">All Categories</SelectItem>
+            {availableCategories.map(cat => (
+              <SelectItem key={cat} value={cat}>{cat}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </div>
 
       <div className="bg-card rounded-2xl shadow-xl shadow-slate-200/50 border border-border/50 overflow-hidden relative min-h-[400px]">
@@ -345,7 +388,7 @@ export function IncomesPage() {
                 <TableHead className="text-[10px] font-black uppercase tracking-widest">Category</TableHead>
                 <TableHead className="text-[10px] font-black uppercase tracking-widest text-center">Date</TableHead>
                 <TableHead className="text-[10px] font-black uppercase tracking-widest text-right">Amount</TableHead>
-                <TableHead className="w-[80px] text-right"></TableHead>
+                {isAdmin && <TableHead className="w-[80px] text-right"></TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -367,7 +410,7 @@ export function IncomesPage() {
                       <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-100 text-[9px] uppercase font-bold py-0 self-start">
                         {income.category}
                       </Badge>
-                      {income.submittedToBank === false ? (
+                      {isPendingBank(income) ? (
                         <Badge variant="outline" className="bg-rose-50 text-rose-700 border-rose-100 text-[8px] uppercase font-black py-0 px-1.5 self-start">
                           Offline Cash
                         </Badge>
@@ -384,37 +427,39 @@ export function IncomesPage() {
                   <TableCell className="text-right font-black text-emerald-600">
                     ₹{income.amount.toLocaleString()}
                   </TableCell>
-                  <TableCell className="text-right p-4">
-                    <DropdownMenu>
-                      <DropdownMenuTrigger render={
-                        <Button variant="ghost" size="icon" className={cn("w-8 h-8 text-muted-foreground hover:text-rose-500", !isAdmin && "hidden")}>
-                          <MoreVertical className="w-4 h-4" />
-                        </Button>
-                      } />
-                      <DropdownMenuContent align="end">
-                        <DropdownMenuItem onClick={() => {
-                          setEditingIncome(income);
-                          setSource(income.source);
-                          setAmount(income.amount.toString());
-                          setCategory(income.category);
-                          setDate(income.date);
-                          setNotes(income.notes || '');
-                          setSubmittedToBank(income.submittedToBank === false ? 'no' : 'yes');
-                          setIsAddOpen(true);
-                        }} className="cursor-pointer">
-                           <Pencil className="w-4 h-4 mr-2 text-indigo-500" /> Edit
-                        </DropdownMenuItem>
-                        <DropdownMenuItem onClick={() => deleteIncome(income.id)} className="text-rose-500 cursor-pointer">
-                           <Trash2 className="w-4 h-4 mr-2" /> Delete
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </TableCell>
+                  {isAdmin && (
+                    <TableCell className="text-right p-4">
+                      <DropdownMenu>
+                        <DropdownMenuTrigger render={
+                          <Button variant="ghost" size="icon" className="w-8 h-8 text-muted-foreground hover:text-rose-500">
+                            <MoreVertical className="w-4 h-4" />
+                          </Button>
+                        } />
+                        <DropdownMenuContent align="end">
+                          <DropdownMenuItem onClick={() => {
+                            setEditingIncome(income);
+                            setSource(income.source);
+                            setAmount(income.amount.toString());
+                            setCategory(income.category);
+                            setDate(income.date);
+                            setNotes(income.notes || '');
+                            setSubmittedToBank(isPendingBank(income) ? 'no' : 'yes');
+                            setIsAddOpen(true);
+                          }} className="cursor-pointer">
+                             <Pencil className="w-4 h-4 mr-2 text-indigo-500" /> Edit
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => setIncomeToDelete(income.id)} className="text-rose-500 cursor-pointer">
+                             <Trash2 className="w-4 h-4 mr-2" /> Delete
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </TableCell>
+                  )}
                 </TableRow>
               ))}
               {!loading && filteredIncomes.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={5} className="h-64 text-center">
+                  <TableCell colSpan={isAdmin ? 5 : 4} className="h-64 text-center">
                     <div className="flex flex-col items-center justify-center space-y-3 opacity-30">
                       <DollarSign className="w-12 h-12" />
                       <p className="font-black uppercase tracking-[0.2em] text-[10px]">No income records</p>
@@ -437,7 +482,7 @@ export function IncomesPage() {
                     <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-100 text-[8px] uppercase font-bold py-0">
                       {income.category}
                     </Badge>
-                    {income.submittedToBank === false ? (
+                    {isPendingBank(income) ? (
                       <Badge variant="outline" className="bg-rose-50 text-rose-700 border-rose-100 text-[8px] uppercase font-bold py-0">
                         Offline Cash
                       </Badge>
@@ -463,7 +508,7 @@ export function IncomesPage() {
                         setCategory(income.category);
                         setDate(income.date);
                         setNotes(income.notes || '');
-                        setSubmittedToBank(income.submittedToBank === false ? 'no' : 'yes');
+                        setSubmittedToBank(isPendingBank(income) ? 'no' : 'yes');
                         setIsAddOpen(true);
                       }} 
                       variant="ghost" 
@@ -472,7 +517,7 @@ export function IncomesPage() {
                     >
                       <Pencil className="w-3.5 h-3.5" />
                     </Button>
-                    <Button onClick={() => deleteIncome(income.id)} variant="ghost" size="icon" className={cn("h-8 w-8 text-rose-500", !isAdmin && "hidden")}>
+                    <Button onClick={() => setIncomeToDelete(income.id)} variant="ghost" size="icon" className={cn("h-8 w-8 text-rose-500", !isAdmin && "hidden")}>
                       <Trash2 className="w-3.5 h-3.5" />
                     </Button>
                   </div>
@@ -587,6 +632,21 @@ export function IncomesPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={!!incomeToDelete} onOpenChange={(open) => !open && setIncomeToDelete(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete income record?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This action cannot be undone and will immediately recalculate collective bank and cashflow balances.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel variant="outline" size="default">Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={confirmDeleteIncome} className="bg-rose-500 hover:bg-rose-600">Delete</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

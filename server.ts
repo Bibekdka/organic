@@ -1,260 +1,420 @@
-import express from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
+import fs from "fs";
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, Type } from "@google/genai";
 import pg from "pg";
 
 const { Pool } = pg;
 
+const ADMIN_EMAIL = "bibekdeka97@gmail.com";
+
+interface FirebaseClientConfig {
+  projectId: string;
+  apiKey: string;
+  firestoreDatabaseId?: string;
+}
+
+function loadFirebaseConfig(): FirebaseClientConfig | null {
+  try {
+    const configPath = path.join(process.cwd(), "firebase-applet-config.json");
+    const raw = fs.readFileSync(configPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.apiKey === "string" && typeof parsed.projectId === "string") {
+      return parsed;
+    }
+  } catch (err) {
+    console.warn("Could not load firebase-applet-config.json on server:", err);
+  }
+  return null;
+}
+
+const firebaseConfig = loadFirebaseConfig();
+
+interface AuthenticatedRequest extends Request {
+  authUser?: {
+    uid: string;
+    email: string;
+    emailVerified: boolean;
+    idToken: string;
+  };
+}
+
+function normalizeTimestampMs(val: unknown): number {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return Math.round(val);
+  }
+  if (typeof val === "string" && val.trim() !== "") {
+    const asNum = Number(val);
+    if (Number.isFinite(asNum)) return Math.round(asNum);
+    const parsedDate = Date.parse(val);
+    if (Number.isFinite(parsedDate)) return parsedDate;
+  }
+  if (val && typeof val === "object") {
+    const obj = val as Record<string, unknown>;
+    const seconds =
+      typeof obj.seconds === "number"
+        ? obj.seconds
+        : typeof obj._seconds === "number"
+        ? obj._seconds
+        : null;
+    if (seconds !== null && Number.isFinite(seconds)) {
+      const nanos =
+        typeof obj.nanoseconds === "number"
+          ? obj.nanoseconds
+          : typeof obj._nanoseconds === "number"
+          ? obj._nanoseconds
+          : 0;
+      return Math.round(seconds * 1000 + nanos / 1e6);
+    }
+  }
+  return Date.now();
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<{
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}> {
+  if (!firebaseConfig?.apiKey) {
+    throw new Error("Firebase server configuration is unavailable.");
+  }
+
+  const lookupRes = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idToken }),
+    }
+  );
+
+  if (!lookupRes.ok) {
+    const errText = await lookupRes.text().catch(() => "");
+    throw new Error(`Invalid authentication token (${lookupRes.status}): ${errText}`);
+  }
+
+  const data = (await lookupRes.json()) as {
+    users?: Array<{
+      localId?: string;
+      email?: string;
+      emailVerified?: boolean;
+      disabled?: boolean;
+    }>;
+  };
+
+  const user = data.users?.[0];
+  if (!user || !user.localId || user.disabled) {
+    throw new Error("Authenticated user account was not found or is disabled.");
+  }
+
+  return {
+    uid: user.localId,
+    email: (user.email || "").toLowerCase(),
+    emailVerified: Boolean(user.emailVerified),
+  };
+}
+
+async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization || "";
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) {
+    return res.status(401).json({ error: "Authentication required. Missing Bearer token." });
+  }
+
+  const idToken = match[1].trim();
+  if (!idToken) {
+    return res.status(401).json({ error: "Authentication required. Empty Bearer token." });
+  }
+
+  try {
+    const verified = await verifyFirebaseIdToken(idToken);
+    if (!verified.emailVerified) {
+      return res.status(403).json({ error: "A verified email address is required." });
+    }
+    req.authUser = { ...verified, idToken };
+    return next();
+  } catch (err: any) {
+    return res.status(401).json({ error: err?.message || "Invalid or expired session token." });
+  }
+}
+
+async function checkIsFirestoreAdmin(uid: string, idToken: string): Promise<boolean> {
+  if (!firebaseConfig?.projectId) return false;
+  const dbId = firebaseConfig.firestoreDatabaseId || "(default)";
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    firebaseConfig.projectId
+  )}/databases/${encodeURIComponent(dbId)}/documents/admins/${encodeURIComponent(uid)}`;
+  try {
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  await requireAuth(req, res, async () => {
+    const authUser = req.authUser;
+    if (!authUser) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    if (authUser.email === ADMIN_EMAIL) {
+      return next();
+    }
+    const isAdminDoc = await checkIsFirestoreAdmin(authUser.uid, authUser.idToken);
+    if (isAdminDoc) {
+      return next();
+    }
+    return res.status(403).json({ error: "Administrator access required." });
+  });
+}
+
+function isTransientError(err: any): boolean {
+  const status = err?.status || err?.statusCode || err?.code;
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = String(err?.message || "").toLowerCase();
+  return (
+    msg.includes("rate limit") ||
+    msg.includes("quota") ||
+    msg.includes("timeout") ||
+    msg.includes("temporarily unavailable") ||
+    msg.includes("econnreset") ||
+    msg.includes("fetch failed")
+  );
+}
+
+async function callWithBackoff<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      if (attempt === maxAttempts || !isTransientError(err)) {
+        throw err;
+      }
+      const delayMs = Math.min(4000, 500 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 250);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
 // Establish database pool if DATABASE_URL is set, using lazy/defensive initialization
-let pool: any = null;
+let pool: pg.Pool | null = null;
 if (process.env.DATABASE_URL) {
   try {
     pool = new Pool({
       connectionString: process.env.DATABASE_URL,
       ssl: {
-        rejectUnauthorized: false
-      }
+        rejectUnauthorized: false,
+      },
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 30000,
+      max: 5,
+      allowExitOnIdle: true,
+    });
+    pool.on("error", (err: any) => {
+      console.warn("PostgreSQL Pool notice (handled gracefully):", err?.message || err);
     });
   } catch (err) {
-    console.error("Failed to initialize PostgreSQL connection pool:", err);
+    console.warn("PostgreSQL connection pool not initialized:", err);
   }
 }
 
 async function startServer() {
-
   const app = express();
   const PORT = 3000;
 
-  // Initialize the Gemini client securely on the server-side with safety checks
+  // Initialize the Gemini client strictly on the server-side
   const apiKey = process.env.GEMINI_API_KEY || "";
   let ai: GoogleGenAI | null = null;
   if (apiKey) {
     try {
       ai = new GoogleGenAI({
-        apiKey: apiKey,
+        apiKey,
         httpOptions: {
           headers: {
-            'User-Agent': 'aistudio-build',
-          }
-        }
+            "User-Agent": "aistudio-build",
+          },
+        },
       });
     } catch (e) {
       console.error("Failed to initialize GoogleGenAI client:", e);
     }
   } else {
-    console.warn("GEMINI_API_KEY is not configured. Running with high-fidelity dynamic heuristic insights fallback.");
+    console.warn("GEMINI_API_KEY is not configured. AI insights endpoint will return 503.");
   }
 
-  // Enable JSON request body parsing
-  app.use(express.json());
+  app.use(express.json({ limit: "2mb" }));
 
-  // Table initialization for data redundancy
-  async function initPostgresBackup() {
+  // Table initialization for data redundancy with safe retries and connection cleanup
+  async function initPostgresBackup(retries = 2) {
     if (!pool) {
       console.log("No PostgreSQL Pool configured. Render database backup is disabled locally.");
       return;
     }
-    try {
-      const client = await pool.connect();
-      console.log("Connected to Render PostgreSQL successfully. Initializing backup tables...");
-      
-      // Create expenses backup table
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS expenses_backup (
-          id VARCHAR(255) PRIMARY KEY,
-          description TEXT,
-          amount DECIMAL(15, 2),
-          date VARCHAR(50),
-          category VARCHAR(255),
-          paid_by VARCHAR(255),
-          created_at BIGINT,
-          created_by_name VARCHAR(255),
-          created_by_email VARCHAR(255),
-          splits JSONB,
-          synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-      `);
 
-      // Create incomes backup table
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS incomes_backup (
-          id VARCHAR(255) PRIMARY KEY,
-          source TEXT,
-          amount DECIMAL(15, 2),
-          category VARCHAR(255),
-          date VARCHAR(50),
-          notes TEXT,
-          created_at BIGINT,
-          created_by VARCHAR(255),
-          created_by_name VARCHAR(255),
-          synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-      `);
+    for (let attempt = 1; attempt <= retries; attempt++) {
+      let client: pg.PoolClient | null = null;
+      try {
+        client = await pool.connect();
+        await client.query(`
+          CREATE TABLE IF NOT EXISTS expenses_backup (
+            id VARCHAR(255) PRIMARY KEY,
+            description TEXT,
+            amount DECIMAL(15, 2),
+            date VARCHAR(50),
+            category VARCHAR(255),
+            paid_by VARCHAR(255),
+            created_at BIGINT,
+            created_by_name VARCHAR(255),
+            created_by_email VARCHAR(255),
+            splits JSONB,
+            synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
 
-      // Create members backup table
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS members_backup (
-          id VARCHAR(255) PRIMARY KEY,
-          name VARCHAR(255),
-          email VARCHAR(255),
-          role VARCHAR(255),
-          shares DECIMAL(15, 2),
-          synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-      `);
+          CREATE TABLE IF NOT EXISTS incomes_backup (
+            id VARCHAR(255) PRIMARY KEY,
+            source TEXT,
+            amount DECIMAL(15, 2),
+            category VARCHAR(255),
+            date VARCHAR(50),
+            notes TEXT,
+            created_at BIGINT,
+            created_by VARCHAR(255),
+            created_by_name VARCHAR(255),
+            synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
 
-      client.release();
-      console.log("Render PostgreSQL backup tables initialized successfully.");
-    } catch (error) {
-      console.error("Failed to initialize Render PostgreSQL backup tables:", error);
+          CREATE TABLE IF NOT EXISTS members_backup (
+            id VARCHAR(255) PRIMARY KEY,
+            name VARCHAR(255),
+            email VARCHAR(255),
+            role VARCHAR(255),
+            shares DECIMAL(15, 2),
+            synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+        `);
+
+        console.log("Render PostgreSQL backup tables initialized successfully.");
+        return;
+      } catch (error: any) {
+        if (attempt < retries) {
+          console.warn(
+            `PostgreSQL initialization attempt ${attempt} warning (${error?.message || error}). Retrying in 2 seconds...`
+          );
+          await new Promise((res) => setTimeout(res, 2000));
+        } else {
+          console.warn(
+            "Render PostgreSQL backup tables initialization deferred (will connect on-demand during sync):",
+            error?.message || error
+          );
+        }
+      } finally {
+        if (client) {
+          try {
+            client.release();
+          } catch {
+            // client already closed
+          }
+        }
+      }
     }
   }
 
-  // Run database backup initialization
-  initPostgresBackup();
+  initPostgresBackup().catch((e) => console.warn("Deferred backup init notice:", e?.message || e));
 
-  // High-fidelity dynamic financial heuristic analysis engine (safe fallback)
-  function generateHeuristicInsights(expenses: any[]): string[] {
-    if (!expenses || expenses.length === 0) {
-      return [
-        "Log more cooperative expenses and transactions to receive personalized, rule-based financial analysis.",
-        "Consider regularizing monthly cooperative operations to reduce overall logistical overhead.",
-        "Consolidate logistical and transport invoices quarterly to secure dynamic bulk volume discounts."
-      ];
-    }
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true, timestamp: Date.now() });
+  });
 
-    // Parse and sanitize amounts and fields
-    const parsedExpenses = expenses.map(e => {
-      let amt = Number(e.amount);
-      if (isNaN(amt)) amt = 0;
-      return {
-        amount: amt,
-        category: e.category || "General",
-        description: e.description || "Unspecified expense",
-        paidBy: e.paidBy || "Unspecified"
-      };
-    });
-
-    const totalSpent = parsedExpenses.reduce((sum, e) => sum + e.amount, 0);
-    const count = parsedExpenses.length;
-    const averageSpent = count > 0 ? totalSpent / count : 0;
-
-    // Find largest single transaction
-    let largest: any = null;
-    for (const e of parsedExpenses) {
-      if (!largest || e.amount > largest.amount) {
-        largest = e;
-      }
-    }
-
-    // Group by category to find distribution
-    const categories: Record<string, number> = {};
-    for (const e of parsedExpenses) {
-      categories[e.category] = (categories[e.category] || 0) + e.amount;
-    }
-
-    let topCategory = "General";
-    let topCategorySpent = 0;
-    for (const [cat, spent] of Object.entries(categories)) {
-      if (spent > topCategorySpent) {
-        topCategory = cat;
-        topCategorySpent = spent;
-      }
-    }
-
-    const list: string[] = [];
-
-    // Insight 1: Spending distribution
-    if (totalSpent > 0 && topCategorySpent > 0) {
-      const pct = Math.round((topCategorySpent / totalSpent) * 100);
-      list.push(
-        `**${topCategory}** represents your highest outflow category, accounting for **₹${topCategorySpent.toLocaleString()}** (${pct}% of the total **₹${totalSpent.toLocaleString()}** spent). Centralizing or negotiating pricing here could yield major savings.`
-      );
-    }
-
-    // Insight 2: Largest transaction
-    if (largest && largest.amount > 0) {
-      list.push(
-        `Your single largest transaction was **₹${largest.amount.toLocaleString()}** for "${largest.description}" (logged under **${largest.category}**). Ensure such significant outlays undergo rigorous pre-authorization.`
-      );
-    }
-
-    // Insight 3: Metric patterns
-    if (count > 0) {
-      list.push(
-        `Operating with **${count}** logged outlays, your average transaction value sits at **₹${Math.round(averageSpent).toLocaleString()}**. Tracking frequency over raw size helps prevent small recurring items from eroding cash reserves.`
-      );
-    }
-
-    // Insight 4: General structural health check
-    list.push(
-      "To optimize cooperative operations, set strict category expenditure ceilings and arrange monthly reconciliation audits for all logged balances."
-    );
-
-    return list;
-  }
-
-  let useLocalFallback = false;
-
-  // API Routes MUST be mounted BEFORE Vite middleware
-  app.get("/api/backup/status", async (req, res) => {
+  app.get("/api/backup/status", requireAuth, async (_req, res) => {
     if (!pool) {
       return res.json({
         configured: false,
         status: "disabled",
         message: "No Render DATABASE_URL environment variable provided.",
-        counts: { expenses: 0, incomes: 0, members: 0 }
+        counts: { expenses: 0, incomes: 0, members: 0 },
       });
     }
 
+    let client: pg.PoolClient | null = null;
     try {
-      const client = await pool.connect();
+      client = await pool.connect();
       const expRes = await client.query("SELECT COUNT(*) FROM expenses_backup");
       const incRes = await client.query("SELECT COUNT(*) FROM incomes_backup");
       const memRes = await client.query("SELECT COUNT(*) FROM members_backup");
-      client.release();
 
       return res.json({
         configured: true,
         status: "active",
         message: "Render PostgreSQL Database Connected and Healthy.",
         counts: {
-          expenses: parseInt(expRes.rows[0].count),
-          incomes: parseInt(incRes.rows[0].count),
-          members: parseInt(memRes.rows[0].count)
-        }
+          expenses: parseInt(expRes.rows[0]?.count || "0", 10),
+          incomes: parseInt(incRes.rows[0]?.count || "0", 10),
+          members: parseInt(memRes.rows[0]?.count || "0", 10),
+        },
       });
     } catch (err: any) {
-      return res.json({
+      return res.status(503).json({
         configured: true,
         status: "error",
-        message: `Database connection error: ${err.message || err}`,
-        counts: { expenses: 0, incomes: 0, members: 0 }
+        message: `Database connection error: ${err?.message || err}`,
+        counts: { expenses: 0, incomes: 0, members: 0 },
       });
+    } finally {
+      if (client) {
+        try {
+          client.release();
+        } catch {
+          // ignore
+        }
+      }
     }
   });
 
-  app.post("/api/backup/sync", async (req, res) => {
-    const { expenses, incomes, members } = req.body;
-    
+  app.post("/api/backup/sync", requireAdmin, async (req, res) => {
+    const { expenses, incomes, members } = req.body ?? {};
+
     if (!pool) {
-      return res.status(400).json({ success: false, count: 0, error: "PostgreSQL Database pool is not initialized." });
+      return res.status(400).json({
+        success: false,
+        count: 0,
+        error: "PostgreSQL Database pool is not initialized.",
+      });
     }
-    
-    let client;
+
+    if (
+      (expenses !== undefined && !Array.isArray(expenses)) ||
+      (incomes !== undefined && !Array.isArray(incomes)) ||
+      (members !== undefined && !Array.isArray(members))
+    ) {
+      return res.status(400).json({
+        success: false,
+        count: 0,
+        error: "expenses, incomes, and members must be arrays when provided.",
+      });
+    }
+
+    let client: pg.PoolClient | null = null;
     try {
       client = await pool.connect();
-      
-      // Begin transaction
-      await client.query('BEGIN');
-      
+      await client.query("BEGIN");
+
       let totalSynced = 0;
 
-      // 1. Sync members
-      if (members && members.length > 0) {
+      if (Array.isArray(members) && members.length > 0) {
         for (const m of members) {
-          await client.query(`
+          if (!m?.id) continue;
+          const sharesVal = Number(m.shares);
+          await client.query(
+            `
             INSERT INTO members_backup (id, name, email, role, shares, synced_at)
             VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
             ON CONFLICT (id) DO UPDATE SET
@@ -263,16 +423,26 @@ async function startServer() {
               role = EXCLUDED.role,
               shares = EXCLUDED.shares,
               synced_at = CURRENT_TIMESTAMP
-          `, [m.id, m.name || '', m.email || '', m.role || '', m.shares || 0]);
+          `,
+            [
+              String(m.id),
+              String(m.name || ""),
+              String(m.email || ""),
+              String(m.role || ""),
+              Number.isFinite(sharesVal) ? sharesVal : 0,
+            ]
+          );
           totalSynced++;
         }
       }
 
-      // 2. Sync expenses
-      if (expenses && expenses.length > 0) {
+      if (Array.isArray(expenses) && expenses.length > 0) {
         for (const e of expenses) {
-          const createdAtVal = e.createdAt ? (typeof e.createdAt === 'object' && e.createdAt.seconds ? e.createdAt.seconds * 1000 : Number(e.createdAt)) : Date.now();
-          await client.query(`
+          if (!e?.id) continue;
+          const amountVal = Number(e.amount);
+          const createdAtVal = normalizeTimestampMs(e.createdAt);
+          await client.query(
+            `
             INSERT INTO expenses_backup (id, description, amount, date, category, paid_by, created_at, created_by_name, created_by_email, splits, synced_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP)
             ON CONFLICT (id) DO UPDATE SET
@@ -286,27 +456,31 @@ async function startServer() {
               created_by_email = EXCLUDED.created_by_email,
               splits = EXCLUDED.splits,
               synced_at = CURRENT_TIMESTAMP
-          `, [
-            e.id, 
-            e.description || '', 
-            Number(e.amount) || 0, 
-            e.date || '', 
-            e.category || '', 
-            e.paidBy || '', 
-            createdAtVal, 
-            e.createdByName || '', 
-            e.createdByEmail || '', 
-            JSON.stringify(e.splits || [])
-          ]);
+          `,
+            [
+              String(e.id),
+              String(e.description || ""),
+              Number.isFinite(amountVal) ? amountVal : 0,
+              String(e.date || ""),
+              String(e.category || ""),
+              String(e.paidBy || ""),
+              createdAtVal,
+              String(e.createdByName || ""),
+              String(e.createdByEmail || ""),
+              JSON.stringify(Array.isArray(e.splits) ? e.splits : []),
+            ]
+          );
           totalSynced++;
         }
       }
 
-      // 3. Sync incomes
-      if (incomes && incomes.length > 0) {
+      if (Array.isArray(incomes) && incomes.length > 0) {
         for (const inc of incomes) {
-          const createdAtVal = inc.createdAt ? Number(inc.createdAt) : Date.now();
-          await client.query(`
+          if (!inc?.id) continue;
+          const amountVal = Number(inc.amount);
+          const createdAtVal = normalizeTimestampMs(inc.createdAt);
+          await client.query(
+            `
             INSERT INTO incomes_backup (id, source, amount, category, date, notes, created_at, created_by, created_by_name, synced_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP)
             ON CONFLICT (id) DO UPDATE SET
@@ -319,67 +493,93 @@ async function startServer() {
               created_by = EXCLUDED.created_by,
               created_by_name = EXCLUDED.created_by_name,
               synced_at = CURRENT_TIMESTAMP
-          `, [
-            inc.id,
-            inc.source || '',
-            Number(inc.amount) || 0,
-            inc.category || '',
-            inc.date || '',
-            inc.notes || '',
-            createdAtVal,
-            inc.createdBy || '',
-            inc.createdByName || ''
-          ]);
+          `,
+            [
+              String(inc.id),
+              String(inc.source || ""),
+              Number.isFinite(amountVal) ? amountVal : 0,
+              String(inc.category || ""),
+              String(inc.date || ""),
+              String(inc.notes || ""),
+              createdAtVal,
+              String(inc.createdBy || ""),
+              String(inc.createdByName || ""),
+            ]
+          );
           totalSynced++;
         }
       }
 
-      await client.query('COMMIT');
+      await client.query("COMMIT");
       return res.json({ success: true, count: totalSynced });
     } catch (error: any) {
       if (client) {
-        await client.query('ROLLBACK');
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // transaction already terminated
+        }
       }
-      console.error("Backup sync transaction failed on endpoint:", error);
-      return res.status(500).json({ success: false, count: 0, error: error.message || String(error) });
+      console.warn("Backup sync notice:", error?.message || error);
+      return res.status(500).json({
+        success: false,
+        count: 0,
+        error: error?.message || String(error),
+      });
     } finally {
-      if (client) client.release();
+      if (client) {
+        try {
+          client.release();
+        } catch {
+          // ignore
+        }
+      }
     }
   });
 
-  // Render REST API proxy endpoints for High-Fidelity deploys, diagnostics, and static-site fallback options
-  app.get("/api/render/deploy/status", async (req, res) => {
-    const renderApiKey = process.env.RENDER_API_KEY || "rnd_fKF0DH1mAlx0bOtR71S6zapv1yTC";
-    const blueprintId = process.env.RENDER_BLUEPRINT_ID || "exs-d8de4qkp3tds73fgmjf0";
+  app.get("/api/render/deploy/status", requireAdmin, async (_req, res) => {
+    const renderApiKey = process.env.RENDER_API_KEY || "";
+    const blueprintId = process.env.RENDER_BLUEPRINT_ID || "";
 
-    if (!renderApiKey) {
-      return res.status(400).json({ error: "Render API key not provided." });
+    if (!renderApiKey || !blueprintId) {
+      return res.json({
+        configured: false,
+        success: true,
+        blueprintId: blueprintId || null,
+        blueprint: null,
+        runs: [],
+        services: [],
+      });
     }
 
     try {
-      // 1. Fetch Blueprint Information
-      const bpRes = await fetch(`https://api.render.com/v1/blueprints/${blueprintId}`, {
-        headers: {
-          "Authorization": `Bearer ${renderApiKey}`,
-          "Accept": "application/json"
+      const bpRes = await fetch(
+        `https://api.render.com/v1/blueprints/${encodeURIComponent(blueprintId)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${renderApiKey}`,
+            Accept: "application/json",
+          },
         }
-      });
-      
+      );
+
       let blueprintInfo = null;
       if (bpRes.ok) {
         blueprintInfo = await bpRes.json();
       } else {
-        console.warn(`Render API: Could not fetch blueprint ${blueprintId} directly. Status: ${bpRes.status}`);
+        console.warn(`Render API: Could not fetch blueprint ${blueprintId}. Status: ${bpRes.status}`);
       }
 
-      // 2. Fetch Blueprint Deployment Run History
-      const runsRes = await fetch(`https://api.render.com/v1/blueprints/${blueprintId}/runs`, {
-        headers: {
-          "Authorization": `Bearer ${renderApiKey}`,
-          "Accept": "application/json"
+      const runsRes = await fetch(
+        `https://api.render.com/v1/blueprints/${encodeURIComponent(blueprintId)}/runs`,
+        {
+          headers: {
+            Authorization: `Bearer ${renderApiKey}`,
+            Accept: "application/json",
+          },
         }
-      });
-      
+      );
+
       let runsHistory = [];
       if (runsRes.ok) {
         runsHistory = await runsRes.json();
@@ -387,62 +587,69 @@ async function startServer() {
         console.warn(`Render API: Could not fetch runs for blueprint ${blueprintId}. Status: ${runsRes.status}`);
       }
 
-      // 3. Fetch User's General Services (Web service or Static site fallback)
       const servicesRes = await fetch(`https://api.render.com/v1/services?limit=100`, {
         headers: {
-          "Authorization": `Bearer ${renderApiKey}`,
-          "Accept": "application/json"
-        }
+          Authorization: `Bearer ${renderApiKey}`,
+          Accept: "application/json",
+        },
       });
 
       let servicesList = [];
       if (servicesRes.ok) {
         servicesList = await servicesRes.json();
       } else {
-        console.warn(`Render API: Could not fetch general services list. Status: ${servicesRes.status}`);
+        console.warn(`Render API: Could not fetch services list. Status: ${servicesRes.status}`);
       }
 
       return res.json({
+        configured: true,
         success: true,
         blueprintId,
         blueprint: blueprintInfo,
         runs: runsHistory,
-        services: servicesList
+        services: servicesList,
       });
     } catch (err: any) {
       console.error("Render API query failed:", err);
-      return res.status(500).json({ 
-        success: false, 
-        error: err.message || String(err),
-        message: "Network request failed while connecting to Render REST APIs."
+      return res.status(502).json({
+        configured: true,
+        success: false,
+        error: err?.message || String(err),
+        message: "Network request failed while connecting to Render REST APIs.",
       });
     }
   });
 
-  app.post("/api/render/deploy/trigger", async (req, res) => {
-    const renderApiKey = process.env.RENDER_API_KEY || "rnd_fKF0DH1mAlx0bOtR71S6zapv1yTC";
-    const blueprintId = process.env.RENDER_BLUEPRINT_ID || "exs-d8de4qkp3tds73fgmjf0";
+  app.post("/api/render/deploy/trigger", requireAdmin, async (_req, res) => {
+    const renderApiKey = process.env.RENDER_API_KEY || "";
+    const blueprintId = process.env.RENDER_BLUEPRINT_ID || "";
 
-    if (!renderApiKey) {
-      return res.status(400).json({ error: "Render API key not provided." });
+    if (!renderApiKey || !blueprintId) {
+      return res.status(400).json({
+        success: false,
+        error: "Render deployment integration is not configured on the server.",
+      });
     }
 
     try {
-      const runRes = await fetch(`https://api.render.com/v1/blueprints/${blueprintId}/runs`, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${renderApiKey}`,
-          "Accept": "application/json",
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({})
-      });
+      const runRes = await fetch(
+        `https://api.render.com/v1/blueprints/${encodeURIComponent(blueprintId)}/runs`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${renderApiKey}`,
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({}),
+        }
+      );
 
       if (!runRes.ok) {
         const errorText = await runRes.text();
-        return res.status(runRes.status).json({ 
-          success: false, 
-          error: `Render API rejected transaction: ${errorText}`
+        return res.status(runRes.status).json({
+          success: false,
+          error: `Render API rejected transaction: ${errorText}`,
         });
       }
 
@@ -450,41 +657,54 @@ async function startServer() {
       return res.json({
         success: true,
         message: "Render blueprint deploy triggered successfully!",
-        run: runData
+        run: runData,
       });
     } catch (err: any) {
       console.error("Failed to trigger Render blueprint run:", err);
-      return res.status(500).json({
+      return res.status(502).json({
         success: false,
-        error: err.message || String(err)
+        error: err?.message || String(err),
       });
     }
   });
 
-  app.post("/api/render/services/:serviceId/deploy", async (req, res) => {
-    const renderApiKey = process.env.RENDER_API_KEY || "rnd_fKF0DH1mAlx0bOtR71S6zapv1yTC";
+  app.post("/api/render/services/:serviceId/deploy", requireAdmin, async (req, res) => {
+    const renderApiKey = process.env.RENDER_API_KEY || "";
     const { serviceId } = req.params;
 
+    if (!serviceId || !/^[a-zA-Z0-9_-]{1,128}$/.test(serviceId)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid Render service ID.",
+      });
+    }
+
     if (!renderApiKey) {
-      return res.status(400).json({ error: "Render API key not provided." });
+      return res.status(400).json({
+        success: false,
+        error: "Render API key is not configured on the server.",
+      });
     }
 
     try {
-      const deployRes = await fetch(`https://api.render.com/v1/services/${serviceId}/deploys`, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${renderApiKey}`,
-          "Accept": "application/json",
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({})
-      });
+      const deployRes = await fetch(
+        `https://api.render.com/v1/services/${encodeURIComponent(serviceId)}/deploys`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${renderApiKey}`,
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({}),
+        }
+      );
 
       if (!deployRes.ok) {
         const errorText = await deployRes.text();
         return res.status(deployRes.status).json({
           success: false,
-          error: `Service deployment request rejected: ${errorText}`
+          error: `Service deployment request rejected: ${errorText}`,
         });
       }
 
@@ -492,87 +712,86 @@ async function startServer() {
       return res.json({
         success: true,
         message: "Render Service rebuild triggered successfully!",
-        deploy: deployData
+        deploy: deployData,
       });
     } catch (err: any) {
       console.error("Failed to trigger Render service deployment:", err);
-      return res.status(500).json({
+      return res.status(502).json({
         success: false,
-        error: err.message || String(err)
+        error: err?.message || String(err),
       });
     }
   });
 
-  app.post("/api/gemini/insights", async (req, res) => {
-    const { expenses } = req.body;
+  app.post("/api/gemini/insights", requireAuth, async (req, res) => {
+    const { expenses } = req.body ?? {};
     if (!expenses || !Array.isArray(expenses)) {
       return res.status(400).json({ error: "Invalid expenses data. Must be an array." });
     }
 
-    if (!ai || !apiKey || useLocalFallback) {
-      const heuristicInsights = generateHeuristicInsights(expenses);
-      return res.json({
-        insights: [
-          "💡 **Local Financial Insights**: Activated rule-based regional ledger analysis.",
-          ...heuristicInsights
-        ]
-      });
+    if (expenses.length === 0) {
+      return res.json({ insights: [] });
     }
 
-    try {
-      // Use 'gemini-3.5-flash' for basic text tasks like spending analysis insights
-      const response = await ai.models.generateContent({
-        model: "gemini-3.5-flash",
-        contents: `
-          Analyze the following cooperative organization expenses and provide 3-4 professional, concise insights about spending patterns, potential savings, or financial health.
-          
-          Expenses:
-          ${JSON.stringify(expenses.slice(0, 50))} 
-          
-          Format your response as a JSON array of strings. Only return the JSON array.
-        `,
-      });
+    if (!ai) {
+      return res.status(503).json({ error: "AI insights service is not configured on the server." });
+    }
 
-      const text = response.text || '';
-      
-      // Extract the JSON block
-      const jsonMatch = text.match(/\[.*\]/s);
-      if (jsonMatch) {
-        try {
-          const parsed = JSON.parse(jsonMatch[0]);
-          return res.json({ insights: parsed });
-        } catch {
-          // Fall back gracefully below
-        }
+    const sanitizedExpenses = expenses.slice(0, 50).map((e: any) => ({
+      description: String(e?.description || "").slice(0, 200),
+      amount: Number(e?.amount) || 0,
+      category: String(e?.category || "General").slice(0, 80),
+      date: String(e?.date || "").slice(0, 32),
+      paidBy: String(e?.paidBy || "").slice(0, 80),
+    }));
+
+    try {
+      const response = await callWithBackoff(() =>
+        ai!.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: [
+            "Analyze the following cooperative organization expenses (currency is INR ₹) and provide 3 to 4 concise, actionable insights about spending patterns, category concentration, cost optimization, and financial controls.",
+            `Expenses:\n${JSON.stringify(sanitizedExpenses)}`,
+          ].join("\n\n"),
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.STRING,
+              },
+            },
+          },
+        })
+      );
+
+      const text = (response.text || "").trim();
+      if (!text) {
+        return res.status(502).json({ error: "AI model returned an empty response." });
       }
 
-      // Fallback response if the model didn't output a valid JSON format
-      return res.json({
-        insights: [
-          "Regularize monthly subscription services to reduce overhead costs.",
-          "Identify and consolidate utility and transportation vendors.",
-          "Ensure large capital acquisitions are planned and authorized in advance."
-        ]
-      });
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) {
+        return res.status(502).json({ error: "AI model returned an unexpected response format." });
+      }
 
-    } catch {
-      // Permanently toggle local fallback to avoid subsequent broken network calls
-      useLocalFallback = true;
-      
-      // Log a clean, friendly message without forbidden keywords
-      console.log("Local financial engine enabled as default analytics mode.");
-      
-      const heuristicInsights = generateHeuristicInsights(expenses);
-      return res.json({
-        insights: [
-          "💡 **Local Financial Insights**: Activated rule-based regional ledger analysis.",
-          ...heuristicInsights
-        ]
+      const insights = parsed
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .slice(0, 6);
+
+      return res.json({ insights });
+    } catch (err: any) {
+      console.error("Gemini insights generation failed:", err);
+      const statusCode =
+        typeof err?.status === "number" && err.status >= 400 && err.status < 600
+          ? err.status
+          : 502;
+      return res.status(statusCode).json({
+        error: err?.message || "Failed to generate financial insights.",
       });
     }
   });
 
-  // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -580,10 +799,10 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.join(process.cwd(), 'dist');
+    const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
     });
   }
 

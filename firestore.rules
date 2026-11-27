@@ -9,209 +9,422 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     // GLOBAL HELPERS
     // -------------------------------------------------------------------------
-    function isSignedIn() { return request.auth != null; }
-    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
-    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
-    function incoming() { return request.resource.data; }
-    function existing() { return resource.data; }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'bibekdeka97@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
 
     // -------------------------------------------------------------------------
     // ENTITY VALIDATORS
     // -------------------------------------------------------------------------
     function isValidUser(data) {
       return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
-             data.uid == request.auth.uid &&
-             data.email is string && data.email.size() <= 256;
+             data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'avatarUrl', 'createdAt', 'updatedAt']) &&
+             data.uid is string && data.uid == request.auth.uid &&
+             data.email is string && data.email.size() <= 256 &&
+             data.createdAt is number && data.createdAt >= 0 &&
+             (!data.keys().hasAny(['displayName']) || data.displayName == null || (data.displayName is string && data.displayName.size() <= 200)) &&
+             (!data.keys().hasAny(['photoURL']) || data.photoURL == null || (data.photoURL is string && data.photoURL.size() <= 2048)) &&
+             (!data.keys().hasAny(['avatarUrl']) || data.avatarUrl == null || (data.avatarUrl is string && data.avatarUrl.size() <= 2048)) &&
+             (!data.keys().hasAny(['updatedAt']) || (data.updatedAt is number && data.updatedAt >= 0));
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasAll(['societyId', 'name', 'role', 'status', 'joinedAt', 'shares']) &&
+             data.keys().hasOnly([
+               'id', 'societyId', 'userId', 'name', 'email', 'role', 'status', 'gender',
+               'dob', 'aadharNo', 'panNo', 'phone', 'joinedAt', 'shares', 'avatarUrl',
+               'createdAt', 'createdBy', 'createdByName', 'createdByDevice',
+               'updatedAt', 'updatedBy', 'updatedByName', 'updatedByDevice'
+             ]) &&
+             data.societyId is string && data.societyId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+             data.role in ['admin', 'member', 'president', 'secretary', 'promoter'] &&
+             data.status in ['active', 'inactive'] &&
+             data.joinedAt is number && data.joinedAt >= 0 &&
+             data.shares is number && data.shares >= 0 &&
+             (!data.keys().hasAny(['id']) || (data.id is string && data.id.size() <= 128)) &&
+             (!data.keys().hasAny(['userId']) || (data.userId is string && data.userId.size() <= 128)) &&
+             (!data.keys().hasAny(['email']) || (data.email is string && data.email.size() <= 256)) &&
+             (!data.keys().hasAny(['gender']) || data.gender in ['male', 'female', 'other']) &&
+             (!data.keys().hasAny(['dob']) || (data.dob is string && data.dob.size() <= 32)) &&
+             (!data.keys().hasAny(['aadharNo']) || (data.aadharNo is string && data.aadharNo.size() <= 32)) &&
+             (!data.keys().hasAny(['panNo']) || (data.panNo is string && data.panNo.size() <= 32)) &&
+             (!data.keys().hasAny(['phone']) || (data.phone is string && data.phone.size() <= 32)) &&
+             (!data.keys().hasAny(['avatarUrl']) || (data.avatarUrl is string && data.avatarUrl.size() <= 2048)) &&
+             (!data.keys().hasAny(['createdAt']) || data.createdAt is number || data.createdAt is timestamp) &&
+             (!data.keys().hasAny(['createdBy']) || (data.createdBy is string && data.createdBy.size() <= 128)) &&
+             (!data.keys().hasAny(['createdByName']) || (data.createdByName is string && data.createdByName.size() <= 200)) &&
+             (!data.keys().hasAny(['createdByDevice']) || (data.createdByDevice is string && data.createdByDevice.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedAt']) || data.updatedAt is number || data.updatedAt is timestamp) &&
+             (!data.keys().hasAny(['updatedBy']) || (data.updatedBy is string && data.updatedBy.size() <= 128)) &&
+             (!data.keys().hasAny(['updatedByName']) || (data.updatedByName is string && data.updatedByName.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedByDevice']) || (data.updatedByDevice is string && data.updatedByDevice.size() <= 200));
     }
 
     function isValidExpense(data) {
       return data.keys().hasAll(['description', 'amount', 'paidBy', 'splitType', 'category', 'date', 'splits']) &&
-             data.description is string && data.description.size() <= 1000 &&
+             data.keys().hasOnly([
+               'id', 'societyId', 'description', 'amount', 'category', 'paidBy', 'date',
+               'splitType', 'splits', 'isRecurring', 'recurringFrequency',
+               'createdAt', 'createdBy', 'createdByName', 'createdByDevice',
+               'updatedAt', 'updatedBy', 'updatedByName', 'updatedByDevice'
+             ]) &&
+             data.description is string && data.description.size() >= 1 && data.description.size() <= 1000 &&
              data.amount is number && data.amount >= 0 &&
-             data.category is string && data.category.size() <= 100 &&
-             data.date is string &&
-             data.splits is list &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+             data.paidBy is string && data.paidBy.size() >= 1 && data.paidBy.size() <= 128 &&
+             data.date is string && data.date.size() <= 32 &&
              data.splitType in ['equal', 'percentage', 'custom', 'shares'] &&
-             (!data.keys().hasAny(['createdByName']) || data.createdByName is string) &&
-             (!data.keys().hasAny(['updatedByName']) || data.updatedByName is string);
-    }
-
-    function isValidTask(data) {
-      return data.keys().hasAll(['title', 'status', 'priority', 'createdAt', 'societyId']) &&
-             data.title is string && data.title.size() <= 200 &&
-             data.status in ['todo', 'in_progress', 'done'] &&
-             data.priority in ['low', 'medium', 'high'] &&
-             data.createdAt is number &&
-             data.societyId is string &&
-             (!data.keys().hasAny(['assignedTo']) || data.assignedTo is string || data.assignedTo == null) &&
-             (!data.keys().hasAny(['createdByName']) || data.createdByName is string) &&
-             (!data.keys().hasAny(['updatedByName']) || data.updatedByName is string);
+             data.splits is list && data.splits.size() <= 100 &&
+             (data.splits.size() == 0 || data.splits[0] is map) &&
+             (!data.keys().hasAny(['id']) || (data.id is string && data.id.size() <= 128)) &&
+             (!data.keys().hasAny(['societyId']) || (data.societyId is string && data.societyId.size() <= 128)) &&
+             (!data.keys().hasAny(['isRecurring']) || data.isRecurring is bool) &&
+             (!data.keys().hasAny(['recurringFrequency']) || data.recurringFrequency in ['daily', 'weekly', 'monthly', 'yearly']) &&
+             (!data.keys().hasAny(['createdAt']) || data.createdAt is number || data.createdAt is timestamp) &&
+             (!data.keys().hasAny(['createdBy']) || (data.createdBy is string && data.createdBy.size() <= 128)) &&
+             (!data.keys().hasAny(['createdByName']) || (data.createdByName is string && data.createdByName.size() <= 200)) &&
+             (!data.keys().hasAny(['createdByDevice']) || (data.createdByDevice is string && data.createdByDevice.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedAt']) || data.updatedAt is number || data.updatedAt is timestamp) &&
+             (!data.keys().hasAny(['updatedBy']) || (data.updatedBy is string && data.updatedBy.size() <= 128)) &&
+             (!data.keys().hasAny(['updatedByName']) || (data.updatedByName is string && data.updatedByName.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedByDevice']) || (data.updatedByDevice is string && data.updatedByDevice.size() <= 200));
     }
 
     function isValidIncome(data) {
       return data.keys().hasAll(['source', 'amount', 'category', 'date']) &&
-             data.source is string && data.source.size() <= 200 &&
+             data.keys().hasOnly([
+               'id', 'source', 'amount', 'category', 'date', 'notes', 'submittedToBank',
+               'createdAt', 'createdBy', 'createdByName', 'createdByDevice',
+               'updatedAt', 'updatedBy', 'updatedByName', 'updatedByDevice'
+             ]) &&
+             data.source is string && data.source.size() >= 1 && data.source.size() <= 200 &&
              data.amount is number && data.amount >= 0 &&
-             data.category is string && data.category.size() <= 100 &&
-             data.date is string &&
-             (!data.keys().hasAny(['createdAt']) || data.createdAt is number || data.createdAt is timestamp) &&
-             (!data.keys().hasAny(['createdBy']) || data.createdBy is string) &&
-             (!data.keys().hasAny(['createdByName']) || data.createdByName is string) &&
-             (!data.keys().hasAny(['notes']) || data.notes is string) &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+             data.date is string && data.date.size() <= 32 &&
+             (!data.keys().hasAny(['id']) || (data.id is string && data.id.size() <= 128)) &&
+             (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 2000)) &&
              (!data.keys().hasAny(['submittedToBank']) || data.submittedToBank is bool) &&
-             (!data.keys().hasAny(['updatedBy']) || data.updatedBy is string) &&
-             (!data.keys().hasAny(['updatedAt']) || data.updatedAt is number || data.updatedAt is timestamp);
+             (!data.keys().hasAny(['createdAt']) || data.createdAt is number || data.createdAt is timestamp) &&
+             (!data.keys().hasAny(['createdBy']) || (data.createdBy is string && data.createdBy.size() <= 128)) &&
+             (!data.keys().hasAny(['createdByName']) || (data.createdByName is string && data.createdByName.size() <= 200)) &&
+             (!data.keys().hasAny(['createdByDevice']) || (data.createdByDevice is string && data.createdByDevice.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedAt']) || data.updatedAt is number || data.updatedAt is timestamp) &&
+             (!data.keys().hasAny(['updatedBy']) || (data.updatedBy is string && data.updatedBy.size() <= 128)) &&
+             (!data.keys().hasAny(['updatedByName']) || (data.updatedByName is string && data.updatedByName.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedByDevice']) || (data.updatedByDevice is string && data.updatedByDevice.size() <= 200));
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll(['title', 'status', 'priority', 'createdAt', 'societyId']) &&
+             data.keys().hasOnly([
+               'title', 'description', 'status', 'priority', 'assignedTo', 'dueDate',
+               'societyId', 'createdAt', 'createdBy', 'createdByName', 'createdByDevice',
+               'updatedAt', 'updatedByName', 'updatedByDevice'
+             ]) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.status in ['todo', 'in_progress', 'done'] &&
+             data.priority in ['low', 'medium', 'high'] &&
+             data.createdAt is number && data.createdAt >= 0 &&
+             data.societyId is string && data.societyId.size() <= 128 &&
+             (!data.keys().hasAny(['description']) || (data.description is string && data.description.size() <= 2000)) &&
+             (!data.keys().hasAny(['assignedTo']) || data.assignedTo == null || (data.assignedTo is string && data.assignedTo.size() <= 128)) &&
+             (!data.keys().hasAny(['dueDate']) || (data.dueDate is number && data.dueDate >= 0)) &&
+             (!data.keys().hasAny(['createdBy']) || (data.createdBy is string && data.createdBy.size() <= 128)) &&
+             (!data.keys().hasAny(['createdByName']) || (data.createdByName is string && data.createdByName.size() <= 200)) &&
+             (!data.keys().hasAny(['createdByDevice']) || (data.createdByDevice is string && data.createdByDevice.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedAt']) || data.updatedAt is number || data.updatedAt is timestamp) &&
+             (!data.keys().hasAny(['updatedByName']) || (data.updatedByName is string && data.updatedByName.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedByDevice']) || (data.updatedByDevice is string && data.updatedByDevice.size() <= 200));
     }
 
     function isValidRecurringTemplate(data) {
-      return data.keys().hasAll(['description', 'amount', 'frequency', 'nextExecutionDate', 'active', 'category', 'paidBy', 'splitType', 'date', 'splits']) &&
-             data.description is string && data.description.size() <= 1000 &&
+      return data.keys().hasAll(['description', 'amount', 'frequency', 'nextExecutionDate', 'active', 'category', 'paidBy', 'splitType', 'splits']) &&
+             data.keys().hasOnly([
+               'description', 'amount', 'category', 'paidBy', 'date', 'splitType', 'splits',
+               'frequency', 'nextExecutionDate', 'lastExecutedAt', 'active', 'isRecurring',
+               'createdAt', 'createdBy', 'createdByName',
+               'updatedAt', 'updatedByName', 'updatedByDevice'
+             ]) &&
+             data.description is string && data.description.size() >= 1 && data.description.size() <= 1000 &&
              data.amount is number && data.amount >= 0 &&
+             data.category is string && data.category.size() <= 100 &&
+             data.paidBy is string && data.paidBy.size() <= 128 &&
+             data.splitType in ['equal', 'percentage', 'custom', 'shares'] &&
+             data.splits is list && data.splits.size() <= 100 &&
+             (data.splits.size() == 0 || data.splits[0] is map) &&
              data.frequency in ['daily', 'weekly', 'monthly', 'yearly'] &&
-             data.nextExecutionDate is number &&
-             data.active is bool;
+             data.nextExecutionDate is number && data.nextExecutionDate >= 0 &&
+             data.active is bool &&
+             (!data.keys().hasAny(['date']) || (data.date is string && data.date.size() <= 32)) &&
+             (!data.keys().hasAny(['lastExecutedAt']) || (data.lastExecutedAt is number && data.lastExecutedAt >= 0)) &&
+             (!data.keys().hasAny(['isRecurring']) || data.isRecurring is bool) &&
+             (!data.keys().hasAny(['createdAt']) || data.createdAt is number || data.createdAt is timestamp) &&
+             (!data.keys().hasAny(['createdBy']) || (data.createdBy is string && data.createdBy.size() <= 128)) &&
+             (!data.keys().hasAny(['createdByName']) || (data.createdByName is string && data.createdByName.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedAt']) || data.updatedAt is number || data.updatedAt is timestamp) &&
+             (!data.keys().hasAny(['updatedByName']) || (data.updatedByName is string && data.updatedByName.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedByDevice']) || (data.updatedByDevice is string && data.updatedByDevice.size() <= 200));
     }
-    
+
     function isValidAppSettings(data) {
       return data.keys().hasAll(['sharePrice', 'updatedAt']) &&
+             data.keys().hasOnly([
+               'sharePrice', 'monthlySpentTarget', 'orgName', 'orgLocation',
+               'selfRegistration', 'expenseVisibility', 'settlementNotifications',
+               'customExpenseCategories', 'customIncomeCategories',
+               'updatedAt', 'updatedByName'
+             ]) &&
              data.sharePrice is number && data.sharePrice >= 0 &&
-             data.updatedAt is number &&
-             (!data.keys().hasAny(['updatedByName']) || data.updatedByName is string);
+             data.updatedAt is number && data.updatedAt >= 0 &&
+             (!data.keys().hasAny(['monthlySpentTarget']) || (data.monthlySpentTarget is number && data.monthlySpentTarget >= 0)) &&
+             (!data.keys().hasAny(['orgName']) || (data.orgName is string && data.orgName.size() <= 200)) &&
+             (!data.keys().hasAny(['orgLocation']) || (data.orgLocation is string && data.orgLocation.size() <= 200)) &&
+             (!data.keys().hasAny(['selfRegistration']) || data.selfRegistration is bool) &&
+             (!data.keys().hasAny(['expenseVisibility']) || data.expenseVisibility is bool) &&
+             (!data.keys().hasAny(['settlementNotifications']) || data.settlementNotifications is bool) &&
+             (!data.keys().hasAny(['customExpenseCategories']) || (data.customExpenseCategories is list && data.customExpenseCategories.size() <= 50 && (data.customExpenseCategories.size() == 0 || data.customExpenseCategories[0] is string))) &&
+             (!data.keys().hasAny(['customIncomeCategories']) || (data.customIncomeCategories is list && data.customIncomeCategories.size() <= 50 && (data.customIncomeCategories.size() == 0 || data.customIncomeCategories[0] is string))) &&
+             (!data.keys().hasAny(['updatedByName']) || (data.updatedByName is string && data.updatedByName.size() <= 200));
     }
-    
+
     function isValidShareTransaction(data) {
       return data.keys().hasAll(['memberId', 'memberName', 'change', 'createdAt']) &&
-             data.memberId is string &&
-             data.memberName is string &&
+             data.keys().hasOnly([
+               'memberId', 'memberName', 'previousUnits', 'newUnits', 'change',
+               'reason', 'createdAt', 'createdBy', 'createdByName'
+             ]) &&
+             data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128 &&
+             data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 200 &&
              data.change is number &&
-             (!data.keys().hasAny(['createdByName']) || data.createdByName is string);
+             (!data.keys().hasAny(['previousUnits']) || (data.previousUnits is number && data.previousUnits >= 0)) &&
+             (!data.keys().hasAny(['newUnits']) || (data.newUnits is number && data.newUnits >= 0)) &&
+             (!data.keys().hasAny(['reason']) || (data.reason is string && data.reason.size() <= 500)) &&
+             (!data.keys().hasAny(['createdAt']) || data.createdAt is number || data.createdAt is timestamp) &&
+             (!data.keys().hasAny(['createdBy']) || (data.createdBy is string && data.createdBy.size() <= 128)) &&
+             (!data.keys().hasAny(['createdByName']) || (data.createdByName is string && data.createdByName.size() <= 200));
     }
 
     function isValidOnboarding(data) {
       return data.keys().hasAll(['name', 'createdAt']) &&
-             data.name is string && data.name.size() <= 200 &&
-             (!data.keys().hasAny(['email']) || data.email is string) &&
+             data.keys().hasOnly([
+               'name', 'email', 'suggestedRole', 'gender', 'dob', 'aadharNo', 'panNo',
+               'phone', 'notes', 'shares', 'status',
+               'createdAt', 'createdBy', 'createdByName', 'createdByDevice',
+               'updatedAt', 'updatedByName', 'updatedByDevice'
+             ]) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+             (!data.keys().hasAny(['email']) || (data.email is string && data.email.size() <= 256)) &&
+             (!data.keys().hasAny(['suggestedRole']) || data.suggestedRole in ['admin', 'member', 'president', 'secretary', 'promoter']) &&
              (!data.keys().hasAny(['gender']) || data.gender in ['male', 'female', 'other']) &&
-             (!data.keys().hasAny(['dob']) || data.dob is string) &&
-             (!data.keys().hasAny(['aadharNo']) || data.aadharNo is string) &&
-             (!data.keys().hasAny(['panNo']) || data.panNo is string) &&
-             (!data.keys().hasAny(['phone']) || data.phone is string) &&
-             (!data.keys().hasAny(['suggestedRole']) || data.suggestedRole is string) &&
-             (!data.keys().hasAny(['notes']) || data.notes is string) &&
-             (!data.keys().hasAny(['shares']) || data.shares is number) &&
-             (!data.keys().hasAny(['status']) || data.status is string) &&
-             (!data.keys().hasAny(['createdBy']) || data.createdBy is string) &&
-             (!data.keys().hasAny(['createdByDevice']) || data.createdByDevice is string) &&
-             (!data.keys().hasAny(['createdByName']) || data.createdByName is string) &&
-             (!data.keys().hasAny(['updatedByName']) || data.updatedByName is string) &&
-             (!data.keys().hasAny(['updatedByDevice']) || data.updatedByDevice is string) &&
-             (!data.keys().hasAny(['updatedAt']) || data.updatedAt is timestamp);
+             (!data.keys().hasAny(['dob']) || (data.dob is string && data.dob.size() <= 32)) &&
+             (!data.keys().hasAny(['aadharNo']) || (data.aadharNo is string && data.aadharNo.size() <= 32)) &&
+             (!data.keys().hasAny(['panNo']) || (data.panNo is string && data.panNo.size() <= 32)) &&
+             (!data.keys().hasAny(['phone']) || (data.phone is string && data.phone.size() <= 32)) &&
+             (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 2000)) &&
+             (!data.keys().hasAny(['shares']) || (data.shares is number && data.shares >= 0)) &&
+             (!data.keys().hasAny(['status']) || (data.status is string && data.status.size() <= 64)) &&
+             (!data.keys().hasAny(['createdAt']) || data.createdAt is number || data.createdAt is timestamp) &&
+             (!data.keys().hasAny(['createdBy']) || (data.createdBy is string && data.createdBy.size() <= 128)) &&
+             (!data.keys().hasAny(['createdByName']) || (data.createdByName is string && data.createdByName.size() <= 200)) &&
+             (!data.keys().hasAny(['createdByDevice']) || (data.createdByDevice is string && data.createdByDevice.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedAt']) || data.updatedAt is number || data.updatedAt is timestamp) &&
+             (!data.keys().hasAny(['updatedByName']) || (data.updatedByName is string && data.updatedByName.size() <= 200)) &&
+             (!data.keys().hasAny(['updatedByDevice']) || (data.updatedByDevice is string && data.updatedByDevice.size() <= 200));
     }
 
     // -------------------------------------------------------------------------
     // MATCH BLOCKS
     // -------------------------------------------------------------------------
-
-    function isValidMember(data) {
-      return data.keys().hasAll(['name', 'role', 'status', 'joinedAt', 'shares', 'avatarUrl']) &&
-             data.name is string && data.name.size() <= 200 &&
-             data.role in ['admin', 'member', 'president', 'secretary', 'promoter'] &&
-             data.status in ['active', 'inactive'] &&
-             data.shares is number &&
-             (!data.keys().hasAny(['email']) || data.email is string) &&
-             (!data.keys().hasAny(['gender']) || data.gender in ['male', 'female', 'other']) &&
-             (!data.keys().hasAny(['dob']) || data.dob is string) &&
-             (!data.keys().hasAny(['aadharNo']) || data.aadharNo is string) &&
-             (!data.keys().hasAny(['panNo']) || data.panNo is string) &&
-             (!data.keys().hasAny(['phone']) || data.phone is string) &&
-             (!data.keys().hasAny(['createdByName']) || data.createdByName is string) &&
-             (!data.keys().hasAny(['updatedByName']) || data.updatedByName is string);
-    }
-
     match /users/{userId} {
-      allow get: if isSignedIn() && request.auth.uid == userId;
-      allow create: if isSignedIn() && isOwner(userId) && isValidUser(incoming());
-      allow update: if isSignedIn() && isOwner(userId) && 
-                    incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
-    }
-
-    match /expenses/{expenseId} {
-      // Allow any signed in user to read for now (community app)
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && isValidExpense(incoming()) && (!incoming().keys().hasAny(['createdBy']) || incoming().createdBy == request.auth.uid);
-      allow update: if isSignedIn() && isValidExpense(incoming()) && 
-                     (!existing().keys().hasAny(['createdBy']) || existing().createdBy == null || incoming().createdBy == existing().createdBy || isAdmin()) &&
-                     incoming().diff(existing()).affectedKeys().hasOnly(['description', 'amount', 'paidBy', 'category', 'date', 'splits', 'splitType', 'isRecurring', 'updatedAt', 'updatedByName', 'updatedByDevice']);
-      allow delete: if isSignedIn();
-    }
-
-    match /members/{memberId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && isValidMember(incoming());
-      allow update: if isSignedIn() && (incoming().diff(existing()).affectedKeys().hasOnly(['role', 'name', 'email', 'status', 'shares', 'avatarUrl', 'gender', 'dob', 'aadharNo', 'panNo', 'phone', 'updatedAt', 'updatedByName', 'updatedByDevice']));
-      allow delete: if isSignedIn();
-    }
-
-    match /onboarding/{recordId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && isValidOnboarding(incoming());
-      allow update: if isSignedIn() && (
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'email', 'suggestedRole', 'gender', 'dob', 'aadharNo', 'panNo', 'phone', 'notes', 'shares', 'updatedByName', 'updatedByDevice', 'updatedAt'
-        ])
-      );
-      allow delete: if isSignedIn();
-    }
-
-    match /tasks/{taskId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && isValidTask(incoming());
-      allow update: if isSignedIn() && isValidTask(incoming()) && (
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'priority', 'assignedTo', 'title', 'description', 'updatedAt', 'updatedByName', 'updatedByDevice'])
-      );
-      allow delete: if isSignedIn();
-    }
-
-    match /recurring_templates/{templateId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && isValidRecurringTemplate(incoming());
-      allow update: if isSignedIn() && (
-        incoming().diff(existing()).affectedKeys().hasOnly(['active', 'nextExecutionDate', 'description', 'amount', 'frequency', 'category', 'paidBy', 'splitType', 'date', 'splits', 'isRecurring', 'updatedAt', 'updatedByName', 'updatedByDevice'])
-      );
-      allow delete: if isSignedIn();
-    }
-
-    match /incomes/{incomeId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && isValidIncome(incoming()) && (!incoming().keys().hasAny(['createdBy']) || incoming().createdBy == request.auth.uid);
-      allow update: if isSignedIn() && isValidIncome(incoming()) && 
-                     (!existing().keys().hasAny(['createdBy']) || existing().createdBy == null || incoming().createdBy == existing().createdBy || isAdmin()) &&
-                     incoming().diff(existing()).affectedKeys().hasOnly(['source', 'amount', 'category', 'date', 'notes', 'submittedToBank', 'updatedAt', 'updatedBy', 'updatedByName', 'updatedByDevice']);
-      allow delete: if isSignedIn();
-    }
-
-    match /settings/{settingId} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn(); // For now anyone can update for demo, ideally isAdmin()
-    }
-
-    match /share_transactions/{transId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && isValidShareTransaction(incoming());
-      allow update, delete: if isAdmin();
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isOwner(userId) && isValidUser(incoming());
+      allow update: if isValidId(userId) &&
+                    isValidUser(incoming()) &&
+                    isOwner(userId) &&
+                    incoming().uid == existing().uid &&
+                    incoming().createdAt == existing().createdAt &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'avatarUrl', 'updatedAt']);
+      allow delete: if isValidId(userId) && isAdmin();
     }
 
     match /admins/{adminId} {
-      allow read: if isSignedIn();
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
     }
 
-    match /test/connection {
-      allow read: if true;
+    match /members/{memberId} {
+      allow get: if isValidId(memberId) && (isAdmin() || (isVerifiedUser() && existing().status in ['active', 'inactive']));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().status in ['active', 'inactive']);
+      allow create: if isValidId(memberId) &&
+                    isAdmin() &&
+                    isValidMember(incoming()) &&
+                    (!incoming().keys().hasAny(['createdBy']) || incoming().createdBy == request.auth.uid);
+      allow update: if isValidId(memberId) &&
+                    isValidMember(incoming()) &&
+                    (
+                      (
+                        isAdmin() &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'role', 'name', 'email', 'status', 'shares', 'avatarUrl',
+                          'gender', 'dob', 'aadharNo', 'panNo', 'phone', 'userId',
+                          'updatedAt', 'updatedBy', 'updatedByName', 'updatedByDevice'
+                        ])
+                      ) ||
+                      (
+                        isVerifiedUser() &&
+                        existing().keys().hasAny(['email']) &&
+                        existing().email == request.auth.token.email &&
+                        incoming().userId == request.auth.uid &&
+                        incoming().diff(existing()).affectedKeys().hasOnly(['userId'])
+                      )
+                    );
+      allow delete: if isValidId(memberId) && isAdmin();
     }
 
-    // Admin lookup helper
-    function isAdmin() {
-      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    match /onboarding/{recordId} {
+      allow get: if isValidId(recordId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(recordId) &&
+                    isAdmin() &&
+                    isValidOnboarding(incoming()) &&
+                    (!incoming().keys().hasAny(['createdBy']) || incoming().createdBy == request.auth.uid);
+      allow update: if isValidId(recordId) &&
+                    isAdmin() &&
+                    isValidOnboarding(incoming()) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'name', 'email', 'suggestedRole', 'gender', 'dob', 'aadharNo',
+                      'panNo', 'phone', 'notes', 'shares', 'status',
+                      'updatedByName', 'updatedByDevice', 'updatedAt'
+                    ]);
+      allow delete: if isValidId(recordId) && isAdmin();
+    }
+
+    match /expenses/{expenseId} {
+      allow get: if isValidId(expenseId) && (isAdmin() || (isVerifiedUser() && existing().amount >= 0));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().amount >= 0);
+      allow create: if isValidId(expenseId) &&
+                    isAdmin() &&
+                    isValidExpense(incoming()) &&
+                    (!incoming().keys().hasAny(['createdBy']) || incoming().createdBy == request.auth.uid);
+      allow update: if isValidId(expenseId) &&
+                    isAdmin() &&
+                    isValidExpense(incoming()) &&
+                    (!existing().keys().hasAny(['createdBy']) || incoming().createdBy == existing().createdBy) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'description', 'amount', 'paidBy', 'category', 'date', 'splits',
+                      'splitType', 'isRecurring', 'recurringFrequency',
+                      'updatedAt', 'updatedBy', 'updatedByName', 'updatedByDevice'
+                    ]);
+      allow delete: if isValidId(expenseId) && isAdmin();
+    }
+
+    match /incomes/{incomeId} {
+      allow get: if isValidId(incomeId) && (isAdmin() || (isVerifiedUser() && existing().amount >= 0));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().amount >= 0);
+      allow create: if isValidId(incomeId) &&
+                    isAdmin() &&
+                    isValidIncome(incoming()) &&
+                    (!incoming().keys().hasAny(['createdBy']) || incoming().createdBy == request.auth.uid);
+      allow update: if isValidId(incomeId) &&
+                    isAdmin() &&
+                    isValidIncome(incoming()) &&
+                    (!existing().keys().hasAny(['createdBy']) || incoming().createdBy == existing().createdBy) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'source', 'amount', 'category', 'date', 'notes', 'submittedToBank',
+                      'updatedAt', 'updatedBy', 'updatedByName', 'updatedByDevice'
+                    ]);
+      allow delete: if isValidId(incomeId) && isAdmin();
+    }
+
+    match /tasks/{taskId} {
+      allow get: if isValidId(taskId) && (isAdmin() || (isVerifiedUser() && existing().status in ['todo', 'in_progress', 'done']));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().status in ['todo', 'in_progress', 'done']);
+      allow create: if isValidId(taskId) &&
+                    isAdmin() &&
+                    isValidTask(incoming()) &&
+                    (!incoming().keys().hasAny(['createdBy']) || incoming().createdBy == request.auth.uid);
+      allow update: if isValidId(taskId) &&
+                    isAdmin() &&
+                    isValidTask(incoming()) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'priority', 'assignedTo', 'title', 'description',
+                      'dueDate', 'updatedAt', 'updatedByName', 'updatedByDevice'
+                    ]);
+      allow delete: if isValidId(taskId) && isAdmin();
+    }
+
+    match /recurring_templates/{templateId} {
+      allow get: if isValidId(templateId) && (isAdmin() || (isVerifiedUser() && existing().amount >= 0));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().amount >= 0);
+      allow create: if isValidId(templateId) &&
+                    isAdmin() &&
+                    isValidRecurringTemplate(incoming()) &&
+                    (!incoming().keys().hasAny(['createdBy']) || incoming().createdBy == request.auth.uid);
+      allow update: if isValidId(templateId) &&
+                    isAdmin() &&
+                    isValidRecurringTemplate(incoming()) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'active', 'nextExecutionDate', 'lastExecutedAt', 'description',
+                      'amount', 'frequency', 'category', 'paidBy', 'splitType', 'date',
+                      'splits', 'isRecurring', 'updatedAt', 'updatedByName', 'updatedByDevice'
+                    ]);
+      allow delete: if isValidId(templateId) && isAdmin();
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && (isAdmin() || (isVerifiedUser() && existing().sharePrice >= 0));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().sharePrice >= 0);
+      allow create: if isValidId(settingId) && isAdmin() && isValidAppSettings(incoming());
+      allow update: if isValidId(settingId) &&
+                    isAdmin() &&
+                    isValidAppSettings(incoming()) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'sharePrice', 'monthlySpentTarget', 'orgName', 'orgLocation',
+                      'selfRegistration', 'expenseVisibility', 'settlementNotifications',
+                      'customExpenseCategories', 'customIncomeCategories',
+                      'updatedAt', 'updatedByName'
+                    ]);
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    match /share_transactions/{transId} {
+      allow get: if isValidId(transId) && (isAdmin() || (isVerifiedUser() && existing().memberId is string));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().memberId is string);
+      allow create: if isValidId(transId) &&
+                    isAdmin() &&
+                    isValidShareTransaction(incoming()) &&
+                    (!incoming().keys().hasAny(['createdBy']) || incoming().createdBy == request.auth.uid);
+      allow update, delete: if isValidId(transId) && isAdmin();
     }
   }
 }

@@ -27,6 +27,7 @@ import { db } from '@/lib/firebase';
 import { Task, TaskStatus, TaskPriority, Member } from '@/types';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { cn, getUserAttribution } from '@/lib/utils';
+import { isAdminUser, getTimeMs } from '@/lib/admin';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -79,10 +80,10 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 
-const STATUS_COLUMNS: { id: TaskStatus; label: string; icon: any; color: string; bgColor: string }[] = [
-  { id: 'todo', label: 'Pending', icon: Clock, color: 'text-amber-600', bgColor: 'bg-amber-50' },
-  { id: 'in_progress', label: 'Processing', icon: AlertCircle, color: 'text-blue-600', bgColor: 'bg-blue-50' },
-  { id: 'done', label: 'Done', icon: CheckCircle2, color: 'text-emerald-600', bgColor: 'bg-emerald-50' },
+const STATUS_COLUMNS: { id: TaskStatus; label: string; icon: any; color: string }[] = [
+  { id: 'todo', label: 'Pending', icon: Clock, color: 'text-amber-600' },
+  { id: 'in_progress', label: 'Processing', icon: AlertCircle, color: 'text-blue-600' },
+  { id: 'done', label: 'Done', icon: CheckCircle2, color: 'text-emerald-600' },
 ];
 
 const STICKY_COLORS = [
@@ -105,13 +106,12 @@ interface StickyNoteProps {
   assignee?: Member;
   onDelete: () => void;
   onEdit: () => void;
-  // eslint-disable-next-line no-unused-vars
-  onUpdateStatus(status: TaskStatus): Promise<void> | void;
+  onUpdateStatus: (_status: TaskStatus) => Promise<void> | void;
 }
 
 function StickyNote({ task, assignee, onDelete, onEdit, onUpdateStatus }: StickyNoteProps) {
   const { user } = useAuthStore();
-  const isAdmin = user?.email === 'bibekdeka97@gmail.com';
+  const isAdmin = isAdminUser(user);
   const {
     attributes,
     listeners,
@@ -119,7 +119,7 @@ function StickyNote({ task, assignee, onDelete, onEdit, onUpdateStatus }: Sticky
     transform,
     transition,
     isDragging
-  } = useSortable({ id: task.id });
+  } = useSortable({ id: task.id, disabled: !isAdmin });
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -133,7 +133,13 @@ function StickyNote({ task, assignee, onDelete, onEdit, onUpdateStatus }: Sticky
     return STICKY_COLORS[index];
   };
 
-  const rotation = React.useMemo(() => (Math.random() * 2 - 1).toFixed(1), []);
+  const rotation = React.useMemo(() => {
+    let hash = 0;
+    for (let i = 0; i < task.id.length; i++) {
+      hash = (hash * 31 + task.id.charCodeAt(i)) | 0;
+    }
+    return (((Math.abs(hash) % 21) - 10) * 0.1).toFixed(1);
+  }, [task.id]);
 
   return (
     <div 
@@ -220,7 +226,7 @@ function StickyNote({ task, assignee, onDelete, onEdit, onUpdateStatus }: Sticky
             )}
           </div>
           <div className="text-[8px] font-bold opacity-40 flex flex-col items-end">
-            <span>{new Date(task.createdAt).toLocaleDateString()}</span>
+            <span>{getTimeMs(task.createdAt) > 0 ? new Date(getTimeMs(task.createdAt)).toLocaleDateString() : 'Just now'}</span>
             {(task.updatedByName || task.createdByName) && (
               <span className="italic mt-0.5">By {task.updatedByName || task.createdByName}</span>
             )}
@@ -235,7 +241,7 @@ function StickyNote({ task, assignee, onDelete, onEdit, onUpdateStatus }: Sticky
 
 export function TasksPage() {
   const { user } = useAuthStore();
-  const isAdmin = user?.email === 'bibekdeka97@gmail.com';
+  const isAdmin = isAdminUser(user);
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [members, setMembers] = React.useState<Member[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -244,6 +250,8 @@ export function TasksPage() {
   const [taskToEdit, setTaskToEdit] = React.useState<Task | null>(null);
   const [taskToDelete, setTaskToDelete] = React.useState<string | null>(null);
   const [activeId, setActiveId] = React.useState<string | null>(null);
+  const [priorityFilter, setPriorityFilter] = React.useState<'all' | TaskPriority>('all');
+  const [assigneeFilter, setAssigneeFilter] = React.useState<string>('all');
   
   const [newTitle, setNewTitle] = React.useState('');
   const [newDesc, setNewDesc] = React.useState('');
@@ -417,6 +425,16 @@ export function TasksPage() {
     );
   }
 
+  const filteredTasks = React.useMemo(() => {
+    return tasks.filter(t => {
+      const matchesPriority = priorityFilter === 'all' || t.priority === priorityFilter;
+      const matchesAssignee =
+        assigneeFilter === 'all' ||
+        (assigneeFilter === 'unassigned' ? !t.assignedTo : t.assignedTo === assigneeFilter);
+      return matchesPriority && matchesAssignee;
+    });
+  }, [tasks, priorityFilter, assigneeFilter]);
+
   const activeTask = activeId ? tasks.find(t => t.id === activeId) : null;
 
   return (
@@ -433,10 +451,32 @@ export function TasksPage() {
             "Stick it, move it, done it." - Collaborative task management.
           </p>
         </div>
-        <div className="flex gap-2">
-           <Button variant="outline" className="gap-2 bg-card border-none shadow-sm text-foreground">
-             <Filter className="w-4 h-4" /> Filter
-           </Button>
+        <div className="flex flex-wrap items-center gap-2">
+           <Select value={priorityFilter} onValueChange={(v: any) => setPriorityFilter(v)}>
+             <SelectTrigger className="w-[140px] bg-card border-none shadow-sm text-foreground font-semibold">
+               <Filter className="w-3.5 h-3.5 mr-1.5 text-muted-foreground" />
+               <SelectValue placeholder="Priority" />
+             </SelectTrigger>
+             <SelectContent>
+               <SelectItem value="all">All Priorities</SelectItem>
+               <SelectItem value="high">High</SelectItem>
+               <SelectItem value="medium">Medium</SelectItem>
+               <SelectItem value="low">Low</SelectItem>
+             </SelectContent>
+           </Select>
+           <Select value={assigneeFilter} onValueChange={setAssigneeFilter}>
+             <SelectTrigger className="w-[160px] bg-card border-none shadow-sm text-foreground font-semibold">
+               <UserIcon className="w-3.5 h-3.5 mr-1.5 text-muted-foreground" />
+               <SelectValue placeholder="Assignee" />
+             </SelectTrigger>
+             <SelectContent>
+               <SelectItem value="all">All Assignees</SelectItem>
+               <SelectItem value="unassigned">Unassigned</SelectItem>
+               {members.map(m => (
+                 <SelectItem key={m.id} value={m.id}>{m.name}</SelectItem>
+               ))}
+             </SelectContent>
+           </Select>
            <Button disabled={!isAdmin} onClick={() => setIsAddOpen(true)} className={cn("gap-2 shadow-lg shadow-amber-200 bg-amber-400 hover:bg-amber-500 text-amber-950 font-black border-b-4 border-amber-600 active:border-b-0 active:translate-y-1 transition-all disabled:opacity-50 disabled:pointer-events-none")}>
              <Plus className="w-4 h-4" /> Stick Note
            </Button>
@@ -446,33 +486,36 @@ export function TasksPage() {
       <DndContext
         sensors={sensors}
         collisionDetection={closestCenter}
-        onDragStart={(e) => setActiveId(e.active.id as string)}
+        onDragStart={(e) => {
+          if (!isAdmin) return;
+          setActiveId(e.active.id as string);
+        }}
         onDragEnd={handleDragEnd}
       >
         <div className="grid grid-cols-1 md:grid-cols-3 gap-8 h-auto lg:h-[calc(100vh-280px)] min-h-[500px]">
-          {STATUS_COLUMNS.map((column) => (
-            <div key={column.id} className="flex flex-col h-[500px] lg:h-full bg-slate-50/50 rounded-lg border-2 border-dashed border-slate-200 p-6 relative overflow-hidden">
-               <div className="absolute top-0 left-0 w-full h-1 bg-current opacity-10" />
-               
-              <div className="flex items-center justify-between mb-6 px-2">
-                <div className="flex items-center gap-3">
-                  <div className={`w-3 h-3 rounded-full ${column.color.replace('text', 'bg')}`} />
-                  <h3 className={`font-black text-xs uppercase tracking-widest ${column.color}`}>{column.label}</h3>
-                  <Badge variant="secondary" className="rounded-md bg-white border border-slate-200 text-slate-500 text-[10px] px-2 py-0 font-bold">
-                    {tasks.filter(t => t.status === column.id).length}
-                  </Badge>
+          {STATUS_COLUMNS.map((column) => {
+            const columnTasks = filteredTasks.filter(t => t.status === column.id);
+            return (
+              <div key={column.id} className="flex flex-col h-[500px] lg:h-full bg-slate-50/50 rounded-lg border-2 border-dashed border-slate-200 p-6 relative overflow-hidden">
+                 <div className="absolute top-0 left-0 w-full h-1 bg-current opacity-10" />
+                 
+                <div className="flex items-center justify-between mb-6 px-2">
+                  <div className="flex items-center gap-3">
+                    <div className={`w-3 h-3 rounded-full ${column.color.replace('text', 'bg')}`} />
+                    <h3 className={`font-black text-xs uppercase tracking-widest ${column.color}`}>{column.label}</h3>
+                    <Badge variant="secondary" className="rounded-md bg-white border border-slate-200 text-slate-500 text-[10px] px-2 py-0 font-bold">
+                      {columnTasks.length}
+                    </Badge>
+                  </div>
                 </div>
-              </div>
 
-              <div id={column.id} className="flex-1 overflow-y-auto space-y-4 pr-2 scrollbar-hide bg-slate-100/30 rounded-lg p-2 border border-slate-200/50">
-                <SortableContext 
-                  items={tasks.filter(t => t.status === column.id).map(t => t.id)}
-                  strategy={verticalListSortingStrategy}
-                >
-                  <AnimatePresence mode="popLayout">
-                    {tasks
-                      .filter(t => t.status === column.id)
-                      .map((task) => (
+                <div id={column.id} className="flex-1 overflow-y-auto space-y-4 pr-2 scrollbar-hide bg-slate-100/30 rounded-lg p-2 border border-slate-200/50">
+                  <SortableContext 
+                    items={columnTasks.map(t => t.id)}
+                    strategy={verticalListSortingStrategy}
+                  >
+                    <AnimatePresence mode="popLayout">
+                      {columnTasks.map((task) => (
                         <StickyNote 
                           key={task.id} 
                           task={task} 
@@ -482,18 +525,19 @@ export function TasksPage() {
                           onUpdateStatus={(s) => updateTaskStatus(task.id, s)}
                         />
                       ))}
-                  </AnimatePresence>
-                </SortableContext>
-                
-                {tasks.filter(t => t.status === column.id).length === 0 && (
-                  <div className="flex flex-col items-center justify-center py-20 text-center opacity-20">
-                    <column.icon className="w-12 h-12 mb-3" />
-                    <p className="text-[10px] font-black uppercase tracking-[0.2em]">Drop notes here</p>
-                  </div>
-                )}
+                    </AnimatePresence>
+                  </SortableContext>
+                  
+                  {columnTasks.length === 0 && (
+                    <div className="flex flex-col items-center justify-center py-20 text-center opacity-20">
+                      <column.icon className="w-12 h-12 mb-3" />
+                      <p className="text-[10px] font-black uppercase tracking-[0.2em]">Drop notes here</p>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         <DragOverlay dropAnimation={{

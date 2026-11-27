@@ -15,7 +15,8 @@ import { Member } from '@/types';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { useAuthStore } from '@/store/useAuthStore';
 import { toast } from 'sonner';
-import { calculateSettlements } from '@/lib/utils';
+import { calculateSettlements, getUserAttribution } from '@/lib/utils';
+import { isAdminUser, getLocalDateString } from '@/lib/admin';
 
 interface Settlement {
   from: string;
@@ -25,6 +26,7 @@ interface Settlement {
 
 export function SettlementsPage() {
   const { user } = useAuthStore();
+  const isAdmin = isAdminUser(user);
   const [members, setMembers] = React.useState<Member[]>([]);
   const [expenses, setExpenses] = React.useState<any[]>([]);
   const [incomes, setIncomes] = React.useState<any[]>([]);
@@ -33,16 +35,26 @@ export function SettlementsPage() {
   const [isSettling, setIsSettling] = React.useState<Record<number, boolean>>({});
 
   const handleRecordSettlement = async (s: Settlement, index: number) => {
+    if (!isAdmin) {
+      toast.error('Permission Denied: Only administrators can record settlements.');
+      return;
+    }
     const debtorMember = s.from === 'bank' ? { name: 'Collective Bank Account', id: 'bank' } : members.find(m => m.id === s.from);
     const creditorMember = s.to === 'bank' ? { name: 'Collective Bank Account', id: 'bank' } : members.find(m => m.id === s.to);
     if (!debtorMember || !creditorMember) return;
+
+    const attr = getUserAttribution();
+    if (!attr.userId) {
+      toast.error('You must be signed in to record a settlement.');
+      return;
+    }
 
     setIsSettling(prev => ({ ...prev, [index]: true }));
     try {
       await addDoc(collection(db, 'expenses'), {
         description: `Debt Clearance: ${debtorMember.name} settled up with ${creditorMember.name}`,
         amount: parseFloat(s.amount.toFixed(2)),
-        date: new Date().toISOString().split('T')[0],
+        date: getLocalDateString(),
         category: 'Settlement',
         paidBy: s.from, // Debtor paid
         splitType: 'custom',
@@ -53,8 +65,9 @@ export function SettlementsPage() {
           }
         ],
         createdAt: serverTimestamp(),
-        createdByName: user?.displayName || user?.email?.split('@')[0] || 'System',
-        createdByEmail: user?.email || '',
+        createdBy: attr.userId,
+        createdByName: attr.userName,
+        createdByDevice: attr.device,
         isRecurring: false
       });
       toast.success(`Settlement of ₹${s.amount.toLocaleString()} from ${debtorMember.name} to ${creditorMember.name} successfully logged!`);
@@ -88,7 +101,7 @@ export function SettlementsPage() {
       if (snapshot.exists()) {
         setSettings(snapshot.data());
       }
-    });
+    }, (err) => handleFirestoreError(err, OperationType.GET, 'settings/global'));
 
     return () => {
       unsubMem();
@@ -221,7 +234,7 @@ export function SettlementsPage() {
                     </div>
                     <Button 
                        onClick={() => handleRecordSettlement(s, idx)}
-                       disabled={isSettling[idx]}
+                       disabled={!isAdmin || isSettling[idx]}
                        variant="ghost" 
                        size="sm" 
                        className="w-full mt-4 h-8 text-[10px] uppercase font-bold tracking-widest hover:bg-emerald-500/10 hover:text-emerald-500 gap-2 text-foreground border border-transparent hover:border-emerald-500/20 disabled:opacity-50"

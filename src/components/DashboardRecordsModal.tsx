@@ -33,13 +33,14 @@ import { doc, updateDoc, deleteDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { toast } from 'sonner';
-import { cn } from '@/lib/utils';
+import { cn, getUserAttribution } from '@/lib/utils';
+import { getLocalDateString } from '@/lib/admin';
 
 export type RecordTabType = 'bank_balance' | 'pending_deposits' | 'total_spent' | 'total_income' | 'cashflow' | 'members';
 
 interface DashboardRecordsModalProps {
   open: boolean;
-  onOpenChange: (open: boolean) => void; // eslint-disable-line no-unused-vars
+  onOpenChange: (open: boolean) => void;
   initialTab?: RecordTabType;
   allExpenses: any[];
   allIncomes: any[];
@@ -236,7 +237,7 @@ export function DashboardRecordsModal({
         type: 'member' as const,
         title: m.name || 'Member',
         amount: m.shares ? parseFloat(m.shares) : 0,
-        date: m.joinedDate || '',
+        date: m.joinedAt ? getLocalDateString(new Date(m.joinedAt)) : '',
         category: m.role || 'Member',
         email: m.email || '',
         raw: m
@@ -295,7 +296,7 @@ export function DashboardRecordsModal({
       title: item.title,
       amount: String(item.amount),
       category: item.category,
-      date: item.date || new Date().toISOString().split('T')[0],
+      date: item.date || getLocalDateString(),
       notes: item.notes || '',
       paidBy: item.paidBy || 'bank',
       submittedToBank: item.submittedToBank ?? true
@@ -313,6 +314,7 @@ export function DashboardRecordsModal({
 
     setIsSavingEdit(true);
     try {
+      const attr = getUserAttribution();
       if (editingItem.collectionName === 'incomes') {
         const updatePayload = {
           source: editForm.title,
@@ -323,7 +325,8 @@ export function DashboardRecordsModal({
           submittedToBank: editForm.submittedToBank,
           updatedAt: Date.now(),
           updatedBy: user?.uid || 'Admin',
-          updatedByName: user?.displayName || user?.email || 'Admin'
+          updatedByName: user?.displayName || user?.email || 'Admin',
+          updatedByDevice: attr.device
         };
         await updateDoc(doc(db, 'incomes', editingItem.id), updatePayload);
         toast.success(`Updated income record "${editForm.title}"`);
@@ -333,11 +336,11 @@ export function DashboardRecordsModal({
           amount: parsedAmount,
           category: editForm.category,
           date: editForm.date,
-          notes: editForm.notes,
           paidBy: editForm.paidBy,
           updatedAt: Date.now(),
           updatedBy: user?.uid || 'Admin',
-          updatedByName: user?.displayName || user?.email || 'Admin'
+          updatedByName: user?.displayName || user?.email || 'Admin',
+          updatedByDevice: attr.device
         };
         await updateDoc(doc(db, 'expenses', editingItem.id), updatePayload);
         toast.success(`Updated expense record "${editForm.title}"`);
@@ -620,7 +623,11 @@ export function DashboardRecordsModal({
                             )}
                             {record.collectionName === 'expenses' && record.paidBy && (
                               <span className="text-[10px] text-muted-foreground">
-                                Paid by: <b className="text-foreground">{record.paidBy === 'bank' ? '🏦 Bank' : record.paidBy}</b>
+                                Paid by: <b className="text-foreground">
+                                  {record.paidBy === 'bank'
+                                    ? '🏦 Collective Bank'
+                                    : members.find(m => m.id === record.paidBy)?.name || record.paidBy}
+                                </b>
                               </span>
                             )}
                           </div>
@@ -667,7 +674,7 @@ export function DashboardRecordsModal({
                             </Button>
                           )}
 
-                          {isAdmin && (
+                          {isAdmin && record.collectionName !== 'members' && (
                             <>
                               <Button
                                 variant="ghost"
@@ -770,15 +777,17 @@ export function DashboardRecordsModal({
                         )}
                       </div>
 
-                      <div>
-                        <label className="text-[10px] uppercase font-bold text-muted-foreground mb-1 block">Notes / Narrative</label>
-                        <Input
-                          value={editForm.notes}
-                          onChange={(e) => setEditForm(prev => ({ ...prev, notes: e.target.value }))}
-                          placeholder="Optional notes or audit explanation"
-                          className="h-8 text-xs font-sans"
-                        />
-                      </div>
+                      {editingItem.collectionName === 'incomes' && (
+                        <div>
+                          <label className="text-[10px] uppercase font-bold text-muted-foreground mb-1 block">Notes / Narrative</label>
+                          <Input
+                            value={editForm.notes}
+                            onChange={(e) => setEditForm(prev => ({ ...prev, notes: e.target.value }))}
+                            placeholder="Optional notes or audit explanation"
+                            className="h-8 text-xs font-sans"
+                          />
+                        </div>
+                      )}
 
                       <div className="flex items-center justify-end gap-2 pt-2 border-t border-border/30">
                         <Button

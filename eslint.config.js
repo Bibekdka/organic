@@ -5,7 +5,7 @@ import globals from 'globals';
 
 export default [
   {
-    ignores: ['dist/**/*', 'node_modules/**/*', 'firestore.rules']
+    ignores: ['dist/**/*', 'node_modules/**/*']
   },
   {
     files: ['**/*.js', '**/*.ts', '**/*.tsx'],
@@ -21,17 +21,16 @@ export default [
     files: ['**/*.js', '**/*.ts', '**/*.tsx'],
     ...js.configs.recommended,
   },
+  ...tseslint.configs.recommended.map((config) => ({
+    ...config,
+    files: ['**/*.ts', '**/*.tsx'],
+  })),
   {
-    files: ['**/*.js', '**/*.ts', '**/*.tsx'],
-    ...tseslint.configs.recommended[0],
-  },
-  {
-    files: ['**/*.rules'],
-    plugins: {
-      '@firebase/security-rules': firebaseRulesPlugin
-    },
+    files: ['**/*.ts', '**/*.tsx'],
     rules: {
-      ...firebaseRulesPlugin.configs['flat/recommended'].rules
-    }
-  }
+      '@typescript-eslint/no-explicit-any': 'off',
+      '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+    },
+  },
+  firebaseRulesPlugin.configs['flat/recommended'],
 ];

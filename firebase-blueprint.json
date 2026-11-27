@@ -9,27 +9,26 @@
         "email": { "type": "string" },
         "displayName": { "type": "string" },
         "photoURL": { "type": "string" },
-        "createdAt": { "type": "integer" }
+        "avatarUrl": { "type": "string" },
+        "createdAt": { "type": "integer" },
+        "updatedAt": { "type": "integer" }
       },
       "required": ["uid", "email", "createdAt"]
     },
-    "Society": {
-      "title": "Society",
-      "description": "Cooperative society details",
+    "Admin": {
+      "title": "Admin",
+      "description": "Administrator marker document keyed by Firebase UID",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "description": { "type": "string" },
-        "currency": { "type": "string" },
-        "admins": { "type": "array", "items": { "type": "string" } },
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
         "createdAt": { "type": "integer" }
       },
-      "required": ["id", "name", "admins", "createdAt"]
+      "required": ["uid", "email"]
     },
     "Member": {
       "title": "Member",
-      "description": "A member of a society",
+      "description": "A member of the cooperative",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -37,7 +36,7 @@
         "userId": { "type": "string" },
         "name": { "type": "string" },
         "email": { "type": "string" },
-        "role": { "type": "string", "enum": ["admin", "member"] },
+        "role": { "type": "string", "enum": ["admin", "member", "president", "secretary", "promoter"] },
         "status": { "type": "string", "enum": ["active", "inactive"] },
         "gender": { "type": "string", "enum": ["male", "female", "other"] },
         "dob": { "type": "string" },
@@ -45,16 +44,22 @@
         "panNo": { "type": "string" },
         "phone": { "type": "string" },
         "joinedAt": { "type": "integer" },
+        "shares": { "type": "number" },
         "avatarUrl": { "type": "string" },
         "createdAt": { "type": "object" },
+        "createdBy": { "type": "string" },
         "createdByName": { "type": "string" },
-        "updatedByName": { "type": "string" }
+        "createdByDevice": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "updatedByDevice": { "type": "string" },
+        "updatedAt": { "type": "object" }
       },
-      "required": ["id", "societyId", "name", "email", "role", "status", "joinedAt"]
+      "required": ["societyId", "name", "role", "status", "joinedAt", "shares"]
     },
     "Income": {
       "title": "Income",
-      "description": "Logged income in a society",
+      "description": "Logged income in the cooperative",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -63,15 +68,21 @@
         "category": { "type": "string" },
         "date": { "type": "string" },
         "notes": { "type": "string" },
+        "submittedToBank": { "type": "boolean" },
         "createdAt": { "type": "object" },
         "createdBy": { "type": "string" },
-        "createdByName": { "type": "string" }
+        "createdByName": { "type": "string" },
+        "createdByDevice": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "updatedByDevice": { "type": "string" },
+        "updatedAt": { "type": "object" }
       },
       "required": ["source", "amount", "category", "date", "createdAt", "createdBy"]
     },
     "Task": {
       "title": "Task",
-      "description": "A task in the society's kanban/todo system",
+      "description": "A task in the cooperative kanban board",
       "type": "object",
       "properties": {
         "title": { "type": "string" },
@@ -79,10 +90,15 @@
         "status": { "type": "string", "enum": ["todo", "in_progress", "done"] },
         "priority": { "type": "string", "enum": ["low", "medium", "high"] },
         "assignedTo": { "type": "string" },
+        "dueDate": { "type": "integer" },
         "createdAt": { "type": "integer" },
         "societyId": { "type": "string" },
+        "createdBy": { "type": "string" },
         "createdByName": { "type": "string" },
-        "updatedByName": { "type": "string" }
+        "createdByDevice": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "updatedByDevice": { "type": "string" },
+        "updatedAt": { "type": "object" }
       },
       "required": ["title", "status", "priority", "createdAt", "societyId"]
     },
@@ -96,20 +112,25 @@
         "category": { "type": "string" },
         "paidBy": { "type": "string" },
         "date": { "type": "string" },
-        "splitType": { "type": "string" },
+        "splitType": { "type": "string", "enum": ["equal", "percentage", "custom", "shares"] },
         "splits": { "type": "array" },
         "createdAt": { "type": "object" },
         "createdBy": { "type": "string" },
+        "createdByName": { "type": "string" },
         "isRecurring": { "type": "boolean" },
-        "frequency": { "type": "string" },
+        "frequency": { "type": "string", "enum": ["daily", "weekly", "monthly", "yearly"] },
         "nextExecutionDate": { "type": "integer" },
-        "active": { "type": "boolean" }
+        "lastExecutedAt": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "updatedByName": { "type": "string" },
+        "updatedByDevice": { "type": "string" },
+        "updatedAt": { "type": "object" }
       },
-      "required": ["description", "amount", "frequency", "nextExecutionDate", "active"]
+      "required": ["description", "amount", "category", "paidBy", "splitType", "splits", "frequency", "nextExecutionDate", "active"]
     },
     "Expense": {
       "title": "Expense",
-      "description": "Logged expense in a society",
+      "description": "Logged expense in the cooperative",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -120,22 +141,29 @@
         "paidBy": { "type": "string" },
         "date": { "type": "string" },
         "splitType": { "type": "string", "enum": ["equal", "percentage", "custom", "shares"] },
-        "splits": { 
-          "type": "array", 
-          "items": { 
+        "splits": {
+          "type": "array",
+          "items": {
             "type": "object",
             "properties": {
               "memberId": { "type": "string" },
               "amount": { "type": "number" },
               "percentage": { "type": "number" }
             }
-          } 
+          }
         },
+        "isRecurring": { "type": "boolean" },
+        "recurringFrequency": { "type": "string", "enum": ["daily", "weekly", "monthly", "yearly"] },
         "createdAt": { "type": "object" },
         "createdBy": { "type": "string" },
         "createdByName": { "type": "string" },
-        "updatedByName": { "type": "string" }
-      }
+        "createdByDevice": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "updatedByDevice": { "type": "string" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["description", "amount", "category", "paidBy", "date", "splitType", "splits"]
     },
     "AppSettings": {
       "title": "App Settings",
@@ -144,6 +172,13 @@
       "properties": {
         "sharePrice": { "type": "number" },
         "monthlySpentTarget": { "type": "number" },
+        "orgName": { "type": "string" },
+        "orgLocation": { "type": "string" },
+        "selfRegistration": { "type": "boolean" },
+        "expenseVisibility": { "type": "boolean" },
+        "settlementNotifications": { "type": "boolean" },
+        "customExpenseCategories": { "type": "array", "items": { "type": "string" } },
+        "customIncomeCategories": { "type": "array", "items": { "type": "string" } },
         "updatedAt": { "type": "integer" },
         "updatedByName": { "type": "string" }
       },
@@ -161,6 +196,7 @@
         "change": { "type": "number" },
         "reason": { "type": "string" },
         "createdAt": { "type": "object" },
+        "createdBy": { "type": "string" },
         "createdByName": { "type": "string" }
       },
       "required": ["memberId", "memberName", "change", "createdAt"]
@@ -182,6 +218,7 @@
         "shares": { "type": "number" },
         "status": { "type": "string" },
         "createdAt": { "type": "object" },
+        "createdBy": { "type": "string" },
         "createdByName": { "type": "string" },
         "createdByDevice": { "type": "string" },
         "updatedByName": { "type": "string" },
@@ -196,9 +233,9 @@
       "schema": "User",
       "description": "Global user profiles"
     },
-    "/societies/{societyId}": {
-      "schema": "Society",
-      "description": "Societies collection"
+    "/admins/{adminId}": {
+      "schema": "Admin",
+      "description": "Administrator registry"
     },
     "/members/{memberId}": {
       "schema": "Member",

@@ -54,13 +54,14 @@ import { AddExpenseDialog } from '@/components/AddExpenseDialog';
 import { collection, query, onSnapshot, orderBy, deleteDoc, doc, addDoc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { cn, getUserAttribution, downloadPDFFile, calculateSettlements } from '@/lib/utils';
+import { isAdminUser, getLocalDateString, getTimeMs } from '@/lib/admin';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
 
 export function ExpensesPage() {
   const { user } = useAuthStore();
-  const isAdmin = user?.email === 'bibekdeka97@gmail.com';
+  const isAdmin = isAdminUser(user);
   // UI State: Controls dialog visibility and tab selection
   const [isAddOpen, setIsAddOpen] = React.useState(false);
   const [expenseToEdit, setExpenseToEdit] = React.useState<any>(null);
@@ -77,9 +78,10 @@ export function ExpensesPage() {
   const [loading, setLoading] = React.useState(true);
   const [activeTab, setActiveTab] = React.useState('all');
   
-  // UX State: Handles client-side searching and category filtering
+  // UX State: Handles client-side searching, category and date filtering
   const [searchTerm, setSearchTerm] = React.useState('');
   const [categoryFilter, setCategoryFilter] = React.useState('all');
+  const [dateRangeFilter, setDateRangeFilter] = React.useState<'all_time' | 'this_month' | 'last_30_days' | 'last_7_days'>('all_time');
 
   /**
    * Data Layer: Real-time listeners for Firestore
@@ -118,7 +120,7 @@ export function ExpensesPage() {
       if (snapshot.exists()) {
         setSettings(snapshot.data());
       }
-    });
+    }, (err) => handleFirestoreError(err, OperationType.GET, 'settings/global'));
 
     return () => {
       unsubExp();
@@ -167,11 +169,16 @@ export function ExpensesPage() {
     doc.setFontSize(10);
     doc.text(`Generated on: ${new Date().toLocaleString()}`, 14, 28);
     
+    const getPayerName = (paidBy: string) =>
+      paidBy === 'bank'
+        ? 'Collective Bank'
+        : (members.find(m => m.id === paidBy)?.name || (paidBy ? `User (${paidBy.substring(0, 5)}...)` : 'Member'));
+
     const tableData = filteredExpenses.map(exp => [
       exp.description,
       `₹${exp.amount.toLocaleString()}`,
       exp.date,
-      members.find(m => m.id === exp.paidBy)?.name || `User (${exp.paidBy.substring(0, 5)}...)`,
+      getPayerName(exp.paidBy),
       exp.category
     ]);
 
@@ -252,8 +259,8 @@ export function ExpensesPage() {
     }
 
     const settlementRows = settlements.map(s => {
-      const debtorName = members.find(m => m.id === s.from)?.name || `Member (${s.from.substring(0, 5)}...)`;
-      const creditorName = members.find(m => m.id === s.to)?.name || `Member (${s.to.substring(0, 5)}...)`;
+      const debtorName = s.from === 'bank' ? 'Collective Bank' : (members.find(m => m.id === s.from)?.name || `Member (${s.from.substring(0, 5)}...)`);
+      const creditorName = s.to === 'bank' ? 'Collective Bank' : (members.find(m => m.id === s.to)?.name || `Member (${s.to.substring(0, 5)}...)`);
       return [
         debtorName,
         creditorName,
@@ -269,7 +276,7 @@ export function ExpensesPage() {
       headStyles: { fillColor: [79, 70, 229] }
     });
 
-    const reportName = `expenses_${new Date().toISOString().split('T')[0]}.pdf`;
+    const reportName = `expenses_${getLocalDateString()}.pdf`;
     downloadPDFFile(doc, reportName);
   };
 
@@ -286,13 +293,15 @@ export function ExpensesPage() {
       Description: exp.description,
       Amount: exp.amount,
       Date: exp.date,
-      PaidBy: members.find(m => m.id === exp.paidBy)?.name || `User (${exp.paidBy.substring(0, 5)}...)`,
+      PaidBy: exp.paidBy === 'bank'
+        ? 'Collective Bank'
+        : (members.find(m => m.id === exp.paidBy)?.name || (exp.paidBy ? `User (${exp.paidBy.substring(0, 5)}...)` : 'Member')),
       Category: exp.category,
       SplitType: exp.splitType
     })));
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Expenses");
-    XLSX.writeFile(wb, `expenses_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.writeFile(wb, `expenses_${getLocalDateString()}.xlsx`);
   };
 
   /**
@@ -372,25 +381,25 @@ export function ExpensesPage() {
    */
   const runRecurringTemplate = async (template: any) => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
+      toast.error("Permission Denied: Only administrators can perform this action");
       return;
     }
     const attr = getUserAttribution();
     try {
-      // eslint-disable-next-line no-unused-vars
-      const { id, nextExecutionDate, active, frequency, createdAt, ...expenseData } = template;
-      
-      // 1. Log the expense
+      const frequency = template.frequency;
+      const nowMs = Date.now();
+
+      // 1. Log the expense using allowlisted fields only
       await addDoc(collection(db, 'expenses'), {
-        description: expenseData.description || 'Recurring Expense Execution',
-        amount: Number(expenseData.amount) || 0,
-        category: expenseData.category || 'General',
-        paidBy: expenseData.paidBy || '',
-        splitType: expenseData.splitType || 'equal',
-        splits: Array.isArray(expenseData.splits) ? expenseData.splits : [],
-        isRecurring: expenseData.isRecurring !== undefined ? expenseData.isRecurring : true,
-        ...expenseData,
-        date: new Date().toISOString().split('T')[0],
+        description: template.description || 'Recurring Expense Execution',
+        amount: Number(template.amount) || 0,
+        category: template.category || 'General',
+        paidBy: template.paidBy || '',
+        splitType: template.splitType || 'equal',
+        splits: Array.isArray(template.splits) ? template.splits : [],
+        isRecurring: true,
+        ...(frequency ? { recurringFrequency: frequency } : {}),
+        date: getLocalDateString(),
         createdAt: serverTimestamp(),
         createdBy: attr.userId,
         createdByName: attr.userName,
@@ -404,8 +413,9 @@ export function ExpensesPage() {
       else if (frequency === 'monthly') daysToAdd = 30;
       else if (frequency === 'yearly') daysToAdd = 365;
 
-      await updateDoc(doc(db, 'recurring_templates', id), {
-        nextExecutionDate: Date.now() + daysToAdd * 24 * 60 * 60 * 1000,
+      await updateDoc(doc(db, 'recurring_templates', template.id), {
+        lastExecutedAt: nowMs,
+        nextExecutionDate: nowMs + daysToAdd * 24 * 60 * 60 * 1000,
         updatedByName: attr.userName,
         updatedByDevice: attr.device,
         updatedAt: serverTimestamp()
@@ -419,9 +429,23 @@ export function ExpensesPage() {
   };
 
   const filteredExpenses = expenseList.filter(exp => {
-    const matchesSearch = exp.description.toLowerCase().includes(searchTerm.toLowerCase());
+    const matchesSearch = (exp.description || '').toLowerCase().includes(searchTerm.toLowerCase());
     const matchesCategory = categoryFilter === 'all' || exp.category === categoryFilter;
-    return matchesSearch && matchesCategory;
+    let matchesDate = true;
+    if (dateRangeFilter !== 'all_time') {
+      const todayStr = getLocalDateString();
+      const expDate = exp.date || '';
+      if (dateRangeFilter === 'this_month') {
+        matchesDate = expDate.startsWith(todayStr.substring(0, 7));
+      } else if (dateRangeFilter === 'last_30_days') {
+        const past = getLocalDateString(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000));
+        matchesDate = expDate >= past && expDate <= todayStr;
+      } else if (dateRangeFilter === 'last_7_days') {
+        const past = getLocalDateString(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+        matchesDate = expDate >= past && expDate <= todayStr;
+      }
+    }
+    return matchesSearch && matchesCategory && matchesDate;
   });
 
   const totalSpentAllTime = expenseList.reduce((sum, exp) => sum + exp.amount, 0);
@@ -553,9 +577,20 @@ export function ExpensesPage() {
                })}
             </SelectContent>
          </Select>
-         <Button variant="outline" className="h-11 bg-card border-none shadow-sm gap-2 text-foreground">
-            <Calendar className="w-3.5 h-3.5" /> Date Filter
-         </Button>
+         <Select value={dateRangeFilter} onValueChange={(v: any) => setDateRangeFilter(v)}>
+            <SelectTrigger className="h-11 bg-card border-none shadow-sm text-foreground font-bold">
+               <div className="flex items-center gap-2">
+                  <Calendar className="w-3.5 h-3.5 text-muted-foreground" />
+                  <SelectValue placeholder="All Time" />
+               </div>
+            </SelectTrigger>
+            <SelectContent>
+               <SelectItem value="all_time" className="font-bold">All Time</SelectItem>
+               <SelectItem value="this_month">This Month</SelectItem>
+               <SelectItem value="last_30_days">Last 30 Days</SelectItem>
+               <SelectItem value="last_7_days">Last 7 Days</SelectItem>
+            </SelectContent>
+         </Select>
       </div>
 
       <div className="bg-card rounded-xl shadow-md border-none overflow-hidden relative min-h-[400px]">
@@ -591,17 +626,23 @@ export function ExpensesPage() {
                       <TableCell>
                         <div className="flex items-center gap-2">
                           <div className="w-6 h-6 rounded-full bg-secondary flex items-center justify-center text-[10px] font-bold text-foreground">
-                            {members.find(m => m.id === expense.paidBy)?.name[0] || '?'}
+                            {expense.paidBy === 'bank' ? '🏦' : (members.find(m => m.id === expense.paidBy)?.name[0] || '?')}
                           </div>
                           <div className="flex flex-col">
                             <span className="text-xs font-bold text-foreground truncate max-w-[100px]">
-                              {members.find(m => m.id === expense.paidBy)?.name || `User (${expense.paidBy.substring(0, 5)}...)`}
+                              {expense.paidBy === 'bank'
+                                ? 'Collective Bank'
+                                : (members.find(m => m.id === expense.paidBy)?.name || (expense.paidBy ? `User (${expense.paidBy.substring(0, 5)}...)` : 'Member'))}
                             </span>
-                            {members.find(m => m.id === expense.paidBy)?.role && (
+                            {expense.paidBy === 'bank' ? (
+                              <span className="text-[9px] text-emerald-500 uppercase font-black tracking-tighter">
+                                Treasury
+                              </span>
+                            ) : members.find(m => m.id === expense.paidBy)?.role ? (
                               <span className="text-[9px] text-muted-foreground uppercase font-black tracking-tighter">
                                 {members.find(m => m.id === expense.paidBy)?.role}
                               </span>
-                            )}
+                            ) : null}
                           </div>
                         </div>
                       </TableCell>
@@ -646,7 +687,7 @@ export function ExpensesPage() {
                     </TableRow>
                   )) : (
                     <TableRow>
-                      <TableCell colSpan={7} className="text-center py-20 text-muted-foreground">
+                      <TableCell colSpan={isAdmin ? 8 : 7} className="text-center py-20 text-muted-foreground">
                         <div className="flex flex-col items-center gap-3">
                           <Receipt className="w-12 h-12 opacity-10" />
                           <p className="text-sm">No expenses records found matching your filters.</p>
@@ -683,10 +724,10 @@ export function ExpensesPage() {
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <div className="w-6 h-6 rounded-full bg-primary/20 flex items-center justify-center text-[10px] font-bold text-primary">
-                        {members.find(m => m.id === expense.paidBy)?.name[0] || '?'}
+                        {expense.paidBy === 'bank' ? '🏦' : (members.find(m => m.id === expense.paidBy)?.name[0] || '?')}
                       </div>
-                      <span className="text-[10px] font-medium text-muted-foreground truncate max-w-[100px]">
-                        Paid by {members.find(m => m.id === expense.paidBy)?.name || 'User'}
+                      <span className="text-[10px] font-medium text-muted-foreground truncate max-w-[110px]">
+                        Paid by {expense.paidBy === 'bank' ? 'Collective Bank' : (members.find(m => m.id === expense.paidBy)?.name || 'User')}
                       </span>
                     </div>
                     <div className="flex flex-col items-end mr-4">
@@ -733,7 +774,7 @@ export function ExpensesPage() {
                       <TableCell className="font-bold text-foreground font-mono">₹{template.amount.toLocaleString()}</TableCell>
                       <TableCell className="capitalize text-xs text-muted-foreground">{template.frequency}</TableCell>
                       <TableCell className="text-xs text-muted-foreground">
-                         {new Date(template.nextExecutionDate).toLocaleDateString()}
+                         {getTimeMs(template.nextExecutionDate) > 0 ? new Date(getTimeMs(template.nextExecutionDate)).toLocaleDateString() : 'Not scheduled'}
                       </TableCell>
                       <TableCell>
                         <Badge variant={template.active ? 'default' : 'secondary'} className="text-[10px]">
@@ -771,7 +812,7 @@ export function ExpensesPage() {
                     </TableRow>
                   )) : (
                     <TableRow>
-                      <TableCell colSpan={6} className="text-center py-20 text-muted-foreground text-foreground">
+                      <TableCell colSpan={isAdmin ? 6 : 5} className="text-center py-20 text-muted-foreground">
                          <div className="flex flex-col items-center gap-3">
                             <Repeat className="w-12 h-12 opacity-10" />
                             <p className="text-sm">No recurring expense templates yet.</p>

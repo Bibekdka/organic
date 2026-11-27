@@ -4,19 +4,8 @@ export type User = {
   displayName: string | null;
   photoURL: string | null;
   createdAt: number;
+  updatedAt?: number;
   avatarUrl?: string;
-};
-
-export type Society = {
-  id: string;
-  name: string;
-  description: string;
-  currency: string;
-  admins: string[];
-  createdAt: number;
-  rules: {
-    defaultSplitType: SplitType;
-  };
 };
 
 export type Member = {
@@ -33,8 +22,16 @@ export type Member = {
   panNo?: string;
   phone?: string;
   joinedAt: number;
-  shares: number; // Added this
-  avatarUrl?: string; // Permanant avatar
+  shares: number;
+  avatarUrl?: string;
+  createdAt?: any;
+  createdBy?: string;
+  createdByName?: string;
+  createdByDevice?: string;
+  updatedBy?: string;
+  updatedByName?: string;
+  updatedByDevice?: string;
+  updatedAt?: any;
 };
 
 export type SplitType = 'equal' | 'percentage' | 'custom' | 'shares';
@@ -48,17 +45,22 @@ export type Split = {
 
 export type Expense = {
   id: string;
+  societyId?: string;
   description: string;
   amount: number;
   category: string;
-  paidBy: string; // memberId
+  paidBy: string; // memberId or 'bank'
   date: string;
   splitType: SplitType;
   splits: Split[];
   createdAt: any;
   createdBy?: string;
   createdByName?: string;
+  createdByDevice?: string;
+  updatedBy?: string;
   updatedByName?: string;
+  updatedByDevice?: string;
+  updatedAt?: any;
   isRecurring?: boolean;
   recurringFrequency?: Frequency;
 };
@@ -69,31 +71,33 @@ export type RecurringTemplate = {
   amount: number;
   category: string;
   paidBy: string;
+  date?: string;
   splitType: SplitType;
   splits: Split[];
   frequency: Frequency;
   nextExecutionDate: number;
   lastExecutedAt?: number;
   active: boolean;
-};
-
-export type Share = {
-  id: string;
-  societyId: string;
-  memberId: string;
-  percentage: number;
-  units: number;
-  updatedAt: number;
+  isRecurring?: boolean;
+  createdAt?: any;
+  createdBy?: string;
+  createdByName?: string;
+  updatedAt?: any;
+  updatedByName?: string;
+  updatedByDevice?: string;
 };
 
 export type ShareTransaction = {
   id: string;
   memberId: string;
+  memberName?: string;
   previousUnits: number;
   newUnits: number;
   change: number;
   reason: string;
   createdAt: any;
+  createdBy?: string;
+  createdByName?: string;
 };
 
 export type TaskStatus = 'todo' | 'in_progress' | 'done';
@@ -109,7 +113,11 @@ export type Income = {
   createdAt: any;
   createdBy: string;
   createdByName?: string;
+  createdByDevice?: string;
+  updatedBy?: string;
   updatedByName?: string;
+  updatedByDevice?: string;
+  updatedAt?: any;
   submittedToBank?: boolean;
 };
 
@@ -123,8 +131,12 @@ export type Task = {
   assignedTo?: string; // memberId
   dueDate?: number;
   createdAt: number;
+  createdBy?: string;
   createdByName?: string;
+  createdByDevice?: string;
   updatedByName?: string;
+  updatedByDevice?: string;
+  updatedAt?: any;
 };
 
 export type OnboardingRecord = {
@@ -139,14 +151,27 @@ export type OnboardingRecord = {
   phone?: string;
   notes?: string;
   shares?: number;
+  status?: string;
   createdAt: any;
+  createdBy?: string;
   createdByName?: string;
+  createdByDevice?: string;
   updatedByName?: string;
+  updatedByDevice?: string;
+  updatedAt?: any;
 };
 
 export type AppSettings = {
   id: string;
   sharePrice: number;
   monthlySpentTarget?: number;
+  orgName?: string;
+  orgLocation?: string;
+  selfRegistration?: boolean;
+  expenseVisibility?: boolean;
+  settlementNotifications?: boolean;
+  customExpenseCategories?: string[];
+  customIncomeCategories?: string[];
   updatedAt: number;
+  updatedByName?: string;
 };

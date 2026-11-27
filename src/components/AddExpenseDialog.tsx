@@ -31,10 +31,11 @@ import { db, auth } from '@/lib/firebase';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
+import { isAdminUser, getLocalDateString } from '@/lib/admin';
 
 interface AddExpenseDialogProps {
   open: boolean;
-  onOpenChange: (open: boolean) => void; // eslint-disable-line no-unused-vars
+  onOpenChange: (open: boolean) => void;
   initialData?: any;
 }
 
@@ -78,7 +79,7 @@ const DEFAULT_CATEGORIES = [
  */
 export function AddExpenseDialog({ open, onOpenChange, initialData }: AddExpenseDialogProps) {
   const { user } = useAuthStore();
-  const isAdmin = user?.email === 'bibekdeka97@gmail.com';
+  const isAdmin = isAdminUser(user);
   const [members, setMembers] = React.useState<Member[]>([]);
   const [isSubmitting, setIsSubmitting] = React.useState(false);
 
@@ -89,7 +90,7 @@ export function AddExpenseDialog({ open, onOpenChange, initialData }: AddExpense
   const [customCategory, setCustomCategory] = React.useState('');
   const [isCustomCategory, setIsCustomCategory] = React.useState(false);
   const [paidBy, setPaidBy] = React.useState('');
-  const [date, setDate] = React.useState(new Date().toISOString().split('T')[0]);
+  const [date, setDate] = React.useState(getLocalDateString());
   const [splitType, setSplitType] = React.useState<SplitType>('equal');
   const [isRecurring, setIsRecurring] = React.useState(false);
   const [frequency, setFrequency] = React.useState<Frequency>('monthly');
@@ -106,19 +107,31 @@ export function AddExpenseDialog({ open, onOpenChange, initialData }: AddExpense
 
   React.useEffect(() => {
     if (!open) return;
-    const unsubExpenses = onSnapshot(collection(db, 'expenses'), (snapshot) => {
-      setDbExpenses(snapshot.docs.map(d => d.data()));
-    }, () => {});
+    const unsubExpenses = onSnapshot(
+      collection(db, 'expenses'),
+      (snapshot) => {
+        setDbExpenses(snapshot.docs.map((d) => d.data()));
+      },
+      (err) => window.console.warn('Expenses listener warning:', err)
+    );
 
-    const unsubIncomes = onSnapshot(collection(db, 'incomes'), (snapshot) => {
-      setDbIncomes(snapshot.docs.map(d => d.data()));
-    }, () => {});
+    const unsubIncomes = onSnapshot(
+      collection(db, 'incomes'),
+      (snapshot) => {
+        setDbIncomes(snapshot.docs.map((d) => d.data()));
+      },
+      (err) => window.console.warn('Incomes listener warning:', err)
+    );
 
-    const unsubSettings = onSnapshot(doc(db, 'settings', 'global'), (snapshot) => {
-      if (snapshot.exists()) {
-        setGlobalSettings(snapshot.data());
-      }
-    }, () => {});
+    const unsubSettings = onSnapshot(
+      doc(db, 'settings', 'global'),
+      (snapshot) => {
+        if (snapshot.exists()) {
+          setGlobalSettings(snapshot.data());
+        }
+      },
+      (err) => window.console.warn('Settings listener warning:', err)
+    );
 
     return () => {
       unsubExpenses();
@@ -203,13 +216,15 @@ export function AddExpenseDialog({ open, onOpenChange, initialData }: AddExpense
   /**
    * Effect: Initialize form with initialData if editing.
    */
-   React.useEffect(() => {
+  React.useEffect(() => {
     if (initialData && open) {
+      const isIncomeRecord = initialData._collection === 'incomes' || initialData.type === 'income' || Boolean(initialData.source);
+      setTransactionType(isIncomeRecord ? 'income' : 'expense');
       setAmount(initialData.amount || 0);
-      setDescription(initialData.description || '');
-      const defaultList = initialData.type === 'income' || transactionType === 'income'
-        ? sortedIncomeCategories
-        : sortedExpenseCategories;
+      setDescription(isIncomeRecord ? (initialData.source || '') : (initialData.description || ''));
+      setIncomeNotes(initialData.notes || '');
+
+      const defaultList = isIncomeRecord ? sortedIncomeCategories : sortedExpenseCategories;
       const isDefault = defaultList.includes(initialData.category);
       if (isDefault) {
         setCategory(initialData.category);
@@ -219,14 +234,14 @@ export function AddExpenseDialog({ open, onOpenChange, initialData }: AddExpense
         setCustomCategory(initialData.category || '');
       }
       setPaidBy(initialData.paidBy || '');
-      setDate(initialData.date || new Date().toISOString().split('T')[0]);
+      setDate(initialData.date || getLocalDateString());
       setSplitType(initialData.splitType || 'equal');
       setIsRecurring(!!initialData.isRecurring);
-      setSubmittedToBank(initialData.submittedToBank === false ? 'no' : 'yes');
-      
+      setSubmittedToBank(initialData.submittedToBank === false || initialData.submittedToBank === 'no' ? 'no' : 'yes');
+
       const involvedIds = initialData.splits?.map((s: any) => s.memberId) || [];
       setSelectedMemberIds(involvedIds);
-      
+
       if (initialData.splitType === 'percentage' || initialData.splitType === 'custom') {
         const manual: Record<string, number> = {};
         initialData.splits?.forEach((s: any) => {
@@ -313,23 +328,29 @@ export function AddExpenseDialog({ open, onOpenChange, initialData }: AddExpense
     const saveCustomCategoryIfNeeded = async () => {
       if (!isCustomCategory) return;
       try {
+        const baseSettings = {
+          sharePrice: globalSettings?.sharePrice ?? 10,
+          updatedAt: Date.now(),
+        };
         if (transactionType === 'income') {
           const currentCustoms = globalSettings?.customIncomeCategories || [];
           if (!currentCustoms.includes(finalCategory)) {
             await setDoc(doc(db, 'settings', 'global'), {
-              customIncomeCategories: [...currentCustoms, finalCategory]
+              ...baseSettings,
+              customIncomeCategories: [...currentCustoms, finalCategory],
             }, { merge: true });
           }
         } else {
           const currentCustoms = globalSettings?.customExpenseCategories || [];
           if (!currentCustoms.includes(finalCategory)) {
             await setDoc(doc(db, 'settings', 'global'), {
-              customExpenseCategories: [...currentCustoms, finalCategory]
+              ...baseSettings,
+              customExpenseCategories: [...currentCustoms, finalCategory],
             }, { merge: true });
           }
         }
       } catch (err) {
-        console.error("Failed to save custom category permanently:", err);
+        console.error('Failed to save custom category permanently:', err);
       }
     };
 
@@ -485,7 +506,7 @@ export function AddExpenseDialog({ open, onOpenChange, initialData }: AddExpense
     setPaidBy(members.length > 0 ? members[0].id : '');
     setSplitType('equal');
     setSelectedMemberIds(members.map(m => m.id));
-    setDate(new Date().toISOString().split('T')[0]);
+    setDate(getLocalDateString());
     setTransactionType('expense');
     setIncomeNotes('');
     setSubmittedToBank('yes');

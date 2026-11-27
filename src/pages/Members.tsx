@@ -49,41 +49,68 @@ import {
   DialogDescription,
   DialogFooter
 } from '@/components/ui/dialog';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { collection, onSnapshot, query, addDoc, serverTimestamp, deleteDoc, doc, updateDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Member, Expense, OnboardingRecord, AppSettings } from '@/types';
 import { toast } from 'sonner';
 import { cn, getUserAttribution } from '@/lib/utils';
+import { isAdminUser, getLocalDateString, getTimeMs } from '@/lib/admin';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { useAuthStore } from '@/store/useAuthStore';
 
 export function MembersPage() {
   const user = useAuthStore(state => state.user);
-  const isAdmin = user?.email === 'bibekdeka97@gmail.com';
+  const isAdmin = isAdminUser(user);
 
   const [searchTerm, setSearchTerm] = React.useState('');
   const [categoryFilter, setCategoryFilter] = React.useState('all');
+  const [sortBy, setSortBy] = React.useState<'newest' | 'name_asc' | 'shares_desc' | 'paid_desc'>('newest');
   const [members, setMembers] = React.useState<Member[]>([]);
   const [expenses, setExpenses] = React.useState<Expense[]>([]);
   const [onboarding, setOnboarding] = React.useState<OnboardingRecord[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [activeTab, setActiveTab] = React.useState('active');
   const [settings, setSettings] = React.useState<AppSettings | null>(null);
+  const [memberToDelete, setMemberToDelete] = React.useState<Member | null>(null);
+
+  React.useEffect(() => {
+    if (!isAdmin && activeTab === 'onboarding') {
+      setActiveTab('active');
+    }
+  }, [isAdmin, activeTab]);
 
   React.useEffect(() => {
     const unsubMem = onSnapshot(query(collection(db, 'members')), (snapshot) => {
       setMembers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Member)));
-    }, (error) => handleFirestoreError(error, OperationType.LIST, 'members'));
+      setLoading(false);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'members');
+      setLoading(false);
+    });
 
     const unsubExp = onSnapshot(query(collection(db, 'expenses')), (snapshot) => {
       setExpenses(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Expense)));
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'expenses'));
 
-    const unsubOnboarding = onSnapshot(query(collection(db, 'onboarding')), (snapshot) => {
-      setOnboarding(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as OnboardingRecord)));
-      setLoading(false);
-    }, (error) => handleFirestoreError(error, OperationType.LIST, 'onboarding'));
+    let unsubOnboarding = () => {};
+    if (isAdmin) {
+      unsubOnboarding = onSnapshot(query(collection(db, 'onboarding')), (snapshot) => {
+        setOnboarding(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as OnboardingRecord)));
+      }, (error) => handleFirestoreError(error, OperationType.LIST, 'onboarding'));
+    } else {
+      setOnboarding([]);
+    }
 
     const unsubSettings = onSnapshot(doc(db, 'settings', 'global'), (snapshot) => {
       if (snapshot.exists()) {
@@ -99,7 +126,7 @@ export function MembersPage() {
       unsubOnboarding();
       unsubSettings();
     };
-  }, []);
+  }, [isAdmin]);
 
   // Dynamically compile and sort categories for the filter
   const filterCategories = React.useMemo(() => {
@@ -132,7 +159,7 @@ export function MembersPage() {
     });
   }, [expenses, settings?.customExpenseCategories]);
 
-  const sharePrice = settings?.sharePrice || 100;
+  const sharePrice = settings?.sharePrice ?? 10;
 
   const contributions = React.useMemo(() => {
     const stats: Record<string, number> = {};
@@ -211,15 +238,20 @@ export function MembersPage() {
 
   const handleAddMember = async () => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
+      toast.error("Permission Denied: Only administrators can perform this action");
       return;
     }
     if (!newName) return;
+    const attr = getUserAttribution();
+    if (!attr.userId) {
+      toast.error("You must be signed in to perform this action");
+      return;
+    }
     setIsSubmitting(true);
     try {
-      const attr = getUserAttribution();
       const memberShares = parseFloat(newShares) || 0;
       const docRef = await addDoc(collection(db, 'members'), {
+        societyId: 'default-society',
         name: newName,
         email: newEmail || '',
         shares: memberShares,
@@ -239,7 +271,6 @@ export function MembersPage() {
       });
 
       if (memberShares > 0) {
-        // Log transaction
         await addDoc(collection(db, 'share_transactions'), {
           memberId: docRef.id,
           memberName: newName,
@@ -248,18 +279,19 @@ export function MembersPage() {
           change: memberShares,
           reason: 'Initial Share Purchase',
           createdAt: serverTimestamp(),
+          createdBy: attr.userId,
           createdByName: attr.userName
         });
 
-        // Add to incomes
         await addDoc(collection(db, 'incomes'), {
           source: `Share Purchase: ${newName}`,
           amount: memberShares * sharePrice,
           category: 'Sales',
-          date: new Date().toISOString().split('T')[0],
+          date: getLocalDateString(),
           notes: `Member Share Purchase of ${memberShares} units @ ₹${sharePrice}/unit (Initial Join)`,
+          submittedToBank: true,
           createdAt: Date.now(),
-          createdBy: attr.userId || 'Unknown',
+          createdBy: attr.userId,
           createdByName: attr.userName,
           createdByDevice: attr.device
         });
@@ -312,15 +344,19 @@ export function MembersPage() {
 
   const joinTeam = async (record: OnboardingRecord) => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
+      toast.error("Permission Denied: Only administrators can perform this action");
+      return;
+    }
+    const attr = getUserAttribution();
+    if (!attr.userId) {
+      toast.error("You must be signed in to perform this action");
       return;
     }
     setIsSubmitting(true);
     try {
-      const attr = getUserAttribution();
       const memberShares = record.shares || 0;
-      // 1. Add to members
       const docRef = await addDoc(collection(db, 'members'), {
+        societyId: 'default-society',
         name: record.name,
         email: record.email || '',
         shares: memberShares,
@@ -334,12 +370,12 @@ export function MembersPage() {
         avatarUrl: `https://api.dicebear.com/7.x/avataaars/svg?seed=${record.name}`,
         joinedAt: Date.now(),
         createdAt: serverTimestamp(),
+        createdBy: attr.userId,
         createdByName: attr.userName,
         createdByDevice: attr.device
       });
 
       if (memberShares > 0) {
-        // Log transaction
         await addDoc(collection(db, 'share_transactions'), {
           memberId: docRef.id,
           memberName: record.name,
@@ -348,24 +384,24 @@ export function MembersPage() {
           change: memberShares,
           reason: 'Initial Share Purchase',
           createdAt: serverTimestamp(),
+          createdBy: attr.userId,
           createdByName: attr.userName
         });
 
-        // Add to incomes
         await addDoc(collection(db, 'incomes'), {
           source: `Share Purchase: ${record.name}`,
           amount: memberShares * sharePrice,
           category: 'Sales',
-          date: new Date().toISOString().split('T')[0],
+          date: getLocalDateString(),
           notes: `Member Share Purchase of ${memberShares} units @ ₹${sharePrice}/unit (Onboard Join)`,
+          submittedToBank: true,
           createdAt: Date.now(),
-          createdBy: attr.userId || 'Unknown',
+          createdBy: attr.userId,
           createdByName: attr.userName,
           createdByDevice: attr.device
         });
       }
 
-      // 2. Remove from onboarding
       await deleteDoc(doc(db, 'onboarding', record.id));
       
       toast.success(`${record.name} is now a full member!`);
@@ -542,15 +578,13 @@ export function MembersPage() {
 
   const deleteMember = async (id: string) => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
+      toast.error("Permission Denied: Only administrators can perform this action");
       return;
     }
-    console.log('Attempting to delete member with ID:', id);
     try {
       await deleteDoc(doc(db, 'members', id));
       toast.success('Member removed');
     } catch (error) {
-      console.error('Error deleting member:', error);
       handleFirestoreError(error, OperationType.DELETE, `members/${id}`);
     }
   };
@@ -630,10 +664,18 @@ export function MembersPage() {
     };
   }, [members, onboarding]);
 
-  const filteredMembers = members.filter(m => 
-    m.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    (m.email && m.email.toLowerCase().includes(searchTerm.toLowerCase()))
-  );
+  const filteredMembers = React.useMemo(() => {
+    const base = members.filter(m =>
+      m.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (m.email && m.email.toLowerCase().includes(searchTerm.toLowerCase()))
+    );
+    return [...base].sort((a, b) => {
+      if (sortBy === 'name_asc') return a.name.localeCompare(b.name);
+      if (sortBy === 'shares_desc') return (b.shares || 0) - (a.shares || 0);
+      if (sortBy === 'paid_desc') return (contributions[b.id] || 0) - (contributions[a.id] || 0);
+      return getTimeMs(b.joinedAt) - getTimeMs(a.joinedAt);
+    });
+  }, [members, searchTerm, sortBy, contributions]);
 
   const [selectedMember, setSelectedMember] = React.useState<Member | null>(null);
   const [isProfileOpen, setIsProfileOpen] = React.useState(false);
@@ -652,7 +694,7 @@ export function MembersPage() {
     const unsub = onSnapshot(q, (snapshot) => {
       const all = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as any));
       setMemberTransactions(all.filter((t: any) => t.memberId === selectedMember.id)
-        .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)));
+        .sort((a, b) => getTimeMs(b.createdAt) - getTimeMs(a.createdAt)));
       setLoadingProfile(false);
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'share_transactions'));
 
@@ -700,13 +742,15 @@ export function MembersPage() {
               {members.length}
             </Badge>
           </TabsTrigger>
-          <TabsTrigger value="onboarding" className="h-10 px-6 font-bold gap-2 data-[state=active]:bg-primary/5">
-            <UserPlus className="w-4 h-4" /> 
-            <span>Onboarding Queue</span>
-            <Badge variant="secondary" className="h-5 px-1.5 min-w-[20px] justify-center font-bold text-[10px] rounded-full border-none bg-primary/10 text-primary shrink-0">
-              {onboarding.length}
-            </Badge>
-          </TabsTrigger>
+          {isAdmin && (
+            <TabsTrigger value="onboarding" className="h-10 px-6 font-bold gap-2 data-[state=active]:bg-primary/5">
+              <UserPlus className="w-4 h-4" /> 
+              <span>Onboarding Queue</span>
+              <Badge variant="secondary" className="h-5 px-1.5 min-w-[20px] justify-center font-bold text-[10px] rounded-full border-none bg-primary/10 text-primary shrink-0">
+                {onboarding.length}
+              </Badge>
+            </TabsTrigger>
+          )}
         </TabsList>
 
         <TabsContent value="active" className="space-y-6 m-0 animate-in fade-in-50 duration-500">
@@ -829,9 +873,17 @@ export function MembersPage() {
                    })}
                 </SelectContent>
              </Select>
-             <Button variant="outline" className="h-11 bg-card border-none shadow-sm gap-2 text-foreground">
-                Sort by: Recently Joined
-             </Button>
+             <Select value={sortBy} onValueChange={(v) => setSortBy(v as 'newest' | 'name_asc' | 'shares_desc' | 'paid_desc')}>
+                <SelectTrigger className="h-11 bg-card border-none shadow-sm text-foreground font-bold">
+                  <SelectValue placeholder="Sort Members" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="newest">Sort: Recently Joined</SelectItem>
+                  <SelectItem value="name_asc">Sort: Name (A-Z)</SelectItem>
+                  <SelectItem value="shares_desc">Sort: Most Shares</SelectItem>
+                  <SelectItem value="paid_desc">Sort: Highest Paid</SelectItem>
+                </SelectContent>
+             </Select>
           </div>
 
           <div className="bg-card rounded-xl shadow-md border-none overflow-hidden relative min-h-[400px]">
@@ -937,7 +989,10 @@ export function MembersPage() {
                       <TableCell className="text-xs text-muted-foreground">
                         <div className="flex items-center gap-1.5">
                            <Clock className="w-3 h-3" />
-                           {new Date(member.joinedAt).toLocaleDateString()}
+                           {(() => {
+                             const ms = getTimeMs(member.joinedAt);
+                             return ms ? new Date(ms).toLocaleDateString() : 'N/A';
+                           })()}
                         </div>
                       </TableCell>
                       <TableCell className="text-right">
@@ -975,7 +1030,7 @@ export function MembersPage() {
 
                                 <DropdownMenuSeparator />
                                 <DropdownMenuItem 
-                                  onClick={() => deleteMember(member.id)}
+                                  onClick={() => setMemberToDelete(member)}
                                   className="gap-2 text-xs py-2 text-destructive focus:text-destructive cursor-pointer"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" /> Remove Member
@@ -1039,7 +1094,7 @@ export function MembersPage() {
                                <Pencil className="w-3.5 h-3.5" /> Edit
                             </DropdownMenuItem>
                             <DropdownMenuItem 
-                              onClick={() => deleteMember(member.id)}
+                              onClick={() => setMemberToDelete(member)}
                               className="text-xs py-2 gap-2 text-destructive cursor-pointer"
                             >
                                <Trash2 className="w-3.5 h-3.5" /> Delete
@@ -1108,6 +1163,7 @@ export function MembersPage() {
           </div>
         </TabsContent>
 
+        {isAdmin && (
         <TabsContent value="onboarding" className="space-y-6 m-0 animate-in slide-in-from-right-1 duration-500">
           {/* Combined Demographics Summary Bar */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -1277,7 +1333,10 @@ export function MembersPage() {
                           <div className="flex flex-col">
                              <p className="text-[9px] text-muted-foreground">Added by {record.createdByName || 'System'}</p>
                              <p className="text-[10px] font-bold text-foreground">
-                                {record.createdAt?.toDate ? record.createdAt.toDate().toLocaleDateString() : 'Pending'}
+                                {(() => {
+                                  const ms = getTimeMs(record.createdAt);
+                                  return ms ? new Date(ms).toLocaleDateString() : 'Pending';
+                                })()}
                              </p>
                           </div>
                           <Button 
@@ -1306,6 +1365,7 @@ export function MembersPage() {
             </div>
           </div>
         </TabsContent>
+        )}
       </Tabs>
 
       {/* Member Profile Dialog */}
@@ -1429,7 +1489,10 @@ export function MembersPage() {
                                   ) : memberTransactions.length > 0 ? memberTransactions.map((t) => (
                                      <TableRow key={t.id} className="text-[11px]">
                                         <TableCell className="text-muted-foreground">
-                                           {t.createdAt?.toDate ? t.createdAt.toDate().toLocaleDateString() : 'Just now'}
+                                           {(() => {
+                                             const ms = getTimeMs(t.createdAt);
+                                             return ms ? new Date(ms).toLocaleDateString() : 'Just now';
+                                           })()}
                                         </TableCell>
                                         <TableCell className={t.change > 0 ? "text-emerald-500 font-bold" : "text-rose-500 font-bold"}>
                                            {t.change > 0 ? '+' : ''}{t.change}
@@ -1458,17 +1521,15 @@ export function MembersPage() {
                            <h5 className="text-sm font-bold text-foreground">Expense Contributions</h5>
                            <p className="text-[10px] text-muted-foreground">Breakdown of specific payments.</p>
                         </div>
-                        <Select defaultValue="all" onValueChange={setCategoryFilter}>
+                        <Select value={categoryFilter} onValueChange={setCategoryFilter}>
                           <SelectTrigger className="w-[180px] h-9 text-xs bg-muted/20 border-border/40 text-foreground">
                             <SelectValue placeholder="All Categories" />
                           </SelectTrigger>
                           <SelectContent>
-                              <SelectItem value="all">All Items</SelectItem>
-                              <SelectItem value="Food">Food</SelectItem>
-                              <SelectItem value="Travel">Travel</SelectItem>
-                              <SelectItem value="Maintenance">Maintenance</SelectItem>
-                              <SelectItem value="Utility">Utility</SelectItem>
-                              <SelectItem value="Payroll">Payroll</SelectItem>
+                              <SelectItem value="all">All Categories</SelectItem>
+                              {filterCategories.map(cat => (
+                                <SelectItem key={cat} value={cat}>{cat}</SelectItem>
+                              ))}
                           </SelectContent>
                         </Select>
                       </div>
@@ -1486,7 +1547,7 @@ export function MembersPage() {
                           <TableBody>
                             {expenses
                               .filter(e => e.paidBy === selectedMember.id && (categoryFilter === 'all' || e.category === categoryFilter))
-                              .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+                              .sort((a, b) => getTimeMs(b.date) - getTimeMs(a.date))
                               .map(exp => (
                                 <TableRow key={exp.id} className="text-[11px] group">
                                   <TableCell className="font-bold text-foreground">{exp.description}</TableCell>
@@ -2087,6 +2148,31 @@ export function MembersPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={!!memberToDelete} onOpenChange={(open) => !open && setMemberToDelete(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove Member?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Are you sure you want to remove <strong>{memberToDelete?.name}</strong> from the cooperative roster? This action cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (memberToDelete) {
+                  deleteMember(memberToDelete.id);
+                  setMemberToDelete(null);
+                }
+              }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              Remove Member
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

@@ -53,7 +53,8 @@ import {
 import { collection, query, onSnapshot, orderBy, doc, setDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
-import { cn, downloadPDFFile, calculateSettlements } from '@/lib/utils';
+import { cn, downloadPDFFile, calculateSettlements, getUserAttribution } from '@/lib/utils';
+import { isAdminUser, getLocalDateString } from '@/lib/admin';
 import { getSpendingInsights } from '@/services/geminiService';
 import { AddExpenseDialog } from '@/components/AddExpenseDialog';
 import { DashboardRecordsModal, RecordTabType } from '@/components/DashboardRecordsModal';
@@ -69,12 +70,9 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { motion, AnimatePresence } from 'motion/react';
 import { toast } from 'sonner';
 
-// eslint-disable-next-line no-unused-vars
 export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => void } = {}) {
-  // onPageChange available for parent page navigation if needed
-  void onPageChange;
   const { user } = useAuthStore();
-  const isAdmin = user?.email === 'bibekdeka97@gmail.com';
+  const isAdmin = isAdminUser(user);
   const [stats, setStats] = React.useState({
     totalMembers: 0,
     totalSpent: 0,
@@ -86,7 +84,9 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
   });
   const [loading, setLoading] = React.useState(true);
   const [insights, setInsights] = React.useState<string[]>([]);
+  const [insightsError, setInsightsError] = React.useState<string | null>(null);
   const [loadingInsights, setLoadingInsights] = React.useState(false);
+  const loadingInsightsRef = React.useRef(false);
   const [isAddOpen, setIsAddOpen] = React.useState(false);
   const [isProjectedOpen, setIsProjectedOpen] = React.useState(false);
 
@@ -106,10 +106,7 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
 
   // Calendar States
   const [calendarDate, setCalendarDate] = React.useState(() => new Date());
-  const [selectedDayStr, setSelectedDayStr] = React.useState<string>(() => {
-    const today = new Date();
-    return today.toISOString().substring(0, 10); // "YYYY-MM-DD"
-  });
+  const [selectedDayStr, setSelectedDayStr] = React.useState<string>(() => getLocalDateString());
   
   // Planned items state (stored in localstorage for persistent milestones/planner events)
   const [plannedEvents, setPlannedEvents] = React.useState<Record<string, Array<{id: string, text: string, type: 'expense' | 'income' | 'general', amount?: number}>>>(() => {
@@ -130,39 +127,48 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
   }, [plannedEvents]);
 
   React.useEffect(() => {
-    const unsubSettings = onSnapshot(doc(db, 'settings', 'global'), (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data();
-        setGlobalSettings(data);
-        if (data.monthlySpentTarget) {
-          setTargetInputVal(data.monthlySpentTarget.toString());
+    const unsubSettings = onSnapshot(
+      doc(db, 'settings', 'global'),
+      (snapshot) => {
+        if (snapshot.exists()) {
+          const data = snapshot.data();
+          setGlobalSettings(data);
+          if (data.monthlySpentTarget !== undefined) {
+            setTargetInputVal(data.monthlySpentTarget.toString());
+          }
+        } else {
+          setGlobalSettings({ sharePrice: 10, monthlySpentTarget: 50000 });
+          setTargetInputVal('50000');
         }
-      } else {
-        setGlobalSettings({ sharePrice: 10, monthlySpentTarget: 50000 });
-        setTargetInputVal('50000');
-      }
-    });
+      },
+      (err) => handleFirestoreError(err, OperationType.GET, 'settings/global')
+    );
 
     return () => unsubSettings();
   }, []);
 
   const handleSaveTarget = async () => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can set the monthly target.");
+      toast.error("Permission Denied: Only administrators can set the monthly target.");
       return;
     }
     const parsed = parseFloat(targetInputVal);
-    if (!isNaN(parsed) && parsed >= 0) {
-      try {
-        await setDoc(doc(db, 'settings', 'global'), {
-          monthlySpentTarget: parsed,
-          updatedAt: Date.now(),
-          updatedByName: user?.displayName || user?.email || "User"
-        }, { merge: true });
-        setIsEditingTarget(false);
-      } catch (err) {
-        window.console.error("Error saving budget target:", err);
-      }
+    if (isNaN(parsed) || parsed < 0) {
+      toast.error("Please enter a valid non-negative target amount.");
+      return;
+    }
+    const attr = getUserAttribution();
+    try {
+      await setDoc(doc(db, 'settings', 'global'), {
+        sharePrice: globalSettings?.sharePrice ?? 10,
+        monthlySpentTarget: parsed,
+        updatedAt: Date.now(),
+        updatedByName: attr.userName
+      }, { merge: true });
+      toast.success('Monthly target updated');
+      setIsEditingTarget(false);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'settings/global');
     }
   };
 
@@ -204,17 +210,20 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
   const hasFetchedInsights = React.useRef(false);
 
   const generateAIReview = React.useCallback(async (expenses: any[]) => {
-    if (loadingInsights || expenses.length === 0) return;
+    if (loadingInsightsRef.current || expenses.length === 0) return;
+    loadingInsightsRef.current = true;
     setLoadingInsights(true);
+    setInsightsError(null);
     try {
-        const result = await getSpendingInsights(expenses);
-        setInsights(result);
-    } catch (error) {
-        window.console.error("AI Insight error:", error);
+      const result = await getSpendingInsights(expenses);
+      setInsights(result);
+    } catch (error: any) {
+      setInsightsError(error?.message || 'Unable to generate AI spending insights right now.');
     } finally {
-        setLoadingInsights(false);
+      loadingInsightsRef.current = false;
+      setLoadingInsights(false);
     }
-  }, [loadingInsights]);
+  }, []);
 
   React.useEffect(() => {
     // Listen to Members
@@ -227,7 +236,7 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
     const qExpenses = query(collection(db, 'expenses'), orderBy('createdAt', 'desc'));
     const unsubExpenses = onSnapshot(qExpenses, (snapshot) => {
       const expenses = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      const total = expenses.reduce((sum, exp: any) => sum + exp.amount, 0);
+      const total = expenses.reduce((sum, exp: any) => sum + (Number(exp.amount) || 0), 0);
       setStats(prev => ({ 
         ...prev, 
         totalSpent: total,
@@ -236,7 +245,7 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
       }));
       setLoading(false);
       
-      // Fetch initial insights exactly once on first stable database snapshot
+      // Fetch initial insights once on first stable database snapshot
       if (expenses.length > 0 && !hasFetchedInsights.current) {
         hasFetchedInsights.current = true;
         generateAIReview(expenses);
@@ -249,11 +258,16 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
       setStats(prev => ({ ...prev, allIncomes: incomes }));
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'incomes'));
 
-    // Listen to Onboarding
-    const unsubOnboarding = onSnapshot(collection(db, 'onboarding'), (snapshot) => {
-      const onboarding = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      setStats(prev => ({ ...prev, onboarding }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'onboarding'));
+    // Listen to Onboarding (Admin only per security rules)
+    let unsubOnboarding = () => {};
+    if (isAdmin) {
+      unsubOnboarding = onSnapshot(collection(db, 'onboarding'), (snapshot) => {
+        const onboarding = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        setStats(prev => ({ ...prev, onboarding }));
+      }, (err) => handleFirestoreError(err, OperationType.LIST, 'onboarding'));
+    } else {
+      setStats(prev => ({ ...prev, onboarding: [] }));
+    }
 
     return () => {
       unsubMembers();
@@ -261,7 +275,7 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
       unsubIncomes();
       unsubOnboarding();
     };
-  }, [generateAIReview]);
+  }, [generateAIReview, isAdmin]);
 
   const handleExportPDF = () => {
     const doc = new jsPDF();
@@ -274,7 +288,9 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
       exp.description,
       `₹${exp.amount.toLocaleString()}`,
       exp.date,
-      exp.paidBy === 'bank' ? '🏦 Collective Bank' : (stats.members.find(m => m.id === exp.paidBy)?.name || `User (${exp.paidBy.substring(0, 5)}...)`),
+      exp.paidBy === 'bank'
+        ? 'Collective Bank'
+        : (stats.members.find(m => m.id === exp.paidBy)?.name || (exp.paidBy ? `User (${exp.paidBy.substring(0, 5)}...)` : 'Member')),
       exp.category
     ]);
 
@@ -355,8 +371,8 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
     }
 
     const settlementRows = settlements.map(s => {
-      const debtorName = stats.members.find(m => m.id === s.from)?.name || `Member (${s.from.substring(0, 5)}...)`;
-      const creditorName = stats.members.find(m => m.id === s.to)?.name || `Member (${s.to.substring(0, 5)}...)`;
+      const debtorName = s.from === 'bank' ? 'Collective Bank' : (stats.members.find(m => m.id === s.from)?.name || `Member (${s.from.substring(0, 5)}...)`);
+      const creditorName = s.to === 'bank' ? 'Collective Bank' : (stats.members.find(m => m.id === s.to)?.name || `Member (${s.to.substring(0, 5)}...)`);
       return [
         debtorName,
         creditorName,
@@ -372,7 +388,7 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
       headStyles: { fillColor: [79, 70, 229] }
     });
 
-    const reportName = `financial_report_${new Date().toISOString().split('T')[0]}.pdf`;
+    const reportName = `financial_report_${getLocalDateString()}.pdf`;
     downloadPDFFile(doc, reportName);
   };
 
@@ -381,13 +397,15 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
       Description: exp.description,
       Amount: exp.amount,
       Date: exp.date,
-      PaidBy: exp.paidBy === 'bank' ? '🏦 Collective Bank' : (stats.members.find(m => m.id === exp.paidBy)?.name || `User (${exp.paidBy.substring(0, 5)}...)`),
+      PaidBy: exp.paidBy === 'bank'
+        ? 'Collective Bank'
+        : (stats.members.find(m => m.id === exp.paidBy)?.name || (exp.paidBy ? `User (${exp.paidBy.substring(0, 5)}...)` : 'Member')),
       Category: exp.category,
       SplitType: exp.splitType
     })));
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Expenses");
-    XLSX.writeFile(wb, `financial_report_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.writeFile(wb, `financial_report_${getLocalDateString()}.xlsx`);
   };
 
   const memberBalances = React.useMemo(() => {
@@ -426,7 +444,7 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
         type: 'inbound',
         description: inc.source,
         amount: parseFloat(inc.amount) || 0,
-        date: inc.date || new Date().toISOString().split('T')[0],
+        date: inc.date || getLocalDateString(),
         category: inc.category,
         notes: inc.notes || ''
       }));
@@ -1039,7 +1057,7 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
                         const dayExpSum = expenses.reduce((sum, e) => sum + e.amount, 0);
                         const dayIncSum = incomes.reduce((sum, inc) => sum + inc.amount, 0);
                         const isSelected = day.dateStr === selectedDayStr;
-                        const isToday = new Date().toISOString().substring(0, 10) === day.dateStr;
+                        const isToday = getLocalDateString() === day.dateStr;
 
                         return (
                            <button
@@ -1308,7 +1326,22 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
                   {loadingInsights ? (
                      <div className="flex items-center gap-2 text-muted-foreground py-4">
                         <Loader2 className="w-4 h-4 animate-spin text-primary" />
-                        <span className="text-sm italic">Gemini is analyzing your spending patterns...</span>
+                        <span className="text-sm italic">Analyzing your spending patterns...</span>
+                     </div>
+                  ) : insightsError ? (
+                     <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-rose-500/10 border border-rose-500/20 text-xs text-rose-400">
+                        <div className="flex items-center gap-2 min-w-0">
+                           <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
+                           <span className="truncate">{insightsError}</span>
+                        </div>
+                        <Button
+                           size="sm"
+                           variant="outline"
+                           onClick={() => generateAIReview(stats.allExpenses)}
+                           className="h-7 px-2.5 text-xs shrink-0 border-rose-500/30 text-rose-400 hover:bg-rose-500/10"
+                        >
+                           Retry
+                        </Button>
                      </div>
                   ) : (
                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1463,7 +1496,14 @@ export function Dashboard({ onPageChange }: { onPageChange?: (page?: any) => voi
                <CardTitle className="text-lg text-foreground">Recent Activity</CardTitle>
                <CardDescription>Latest expenses logged across the organization.</CardDescription>
             </div>
-            <Button variant="ghost" size="sm" className="text-primary hover:text-primary/80">View All</Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => onPageChange?.('expenses')}
+              className="text-primary hover:text-primary/80"
+            >
+              View All
+            </Button>
          </CardHeader>
          <CardContent>
             <div className="space-y-4">

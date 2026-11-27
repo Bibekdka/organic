@@ -23,7 +23,8 @@ import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { useAuthStore } from '@/store/useAuthStore';
-import { cn } from '@/lib/utils';
+import { cn, getUserAttribution } from '@/lib/utils';
+import { isAdminUser, getLocalDateString, getTimeMs } from '@/lib/admin';
 import { toast } from 'sonner';
 import {
   Dialog,
@@ -66,11 +67,12 @@ interface Expense {
 
 export function BankPage() {
   const { user } = useAuthStore();
-  const isAdmin = user?.email === 'bibekdeka97@gmail.com';
+  const isAdmin = isAdminUser(user);
 
   const [incomes, setIncomes] = React.useState<Income[]>([]);
   const [expenses, setExpenses] = React.useState<Expense[]>([]);
   const [members, setMembers] = React.useState<any[]>([]);
+  const [sharePrice, setSharePrice] = React.useState<number>(10);
   const [loading, setLoading] = React.useState(true);
   const [filter, setFilter] = React.useState<'all' | 'inbound' | 'outbound'>('all');
   const [depositingId, setDepositingId] = React.useState<string | null>(null);
@@ -110,17 +112,31 @@ export function BankPage() {
       setMembers(data);
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'members'));
 
+    // 4. Listen to Global Settings (sharePrice)
+    const unsubSettings = onSnapshot(doc(db, 'settings', 'global'), (snapshot) => {
+      if (snapshot.exists()) {
+        const val = Number(snapshot.data()?.sharePrice);
+        if (Number.isFinite(val) && val > 0) setSharePrice(val);
+      }
+    }, (error) => handleFirestoreError(error, OperationType.GET, 'settings/global'));
+
     return () => {
       unsubIncomes();
       unsubExpenses();
       unsubMembers();
+      unsubSettings();
     };
   }, []);
 
+  const isBankSubmitted = (inc: Income) => {
+    const val = inc.submittedToBank as unknown;
+    return val !== false && val !== 'no';
+  };
+
   // Bank balance details including all contributing transaction arrays and sums
   const bankBalanceDetails = React.useMemo(() => {
-    // Inbound resources contributing to the bank balance (submittedToBank != false)
-    const verifiedInbounds = incomes.filter(inc => inc.submittedToBank !== false);
+    // Inbound resources contributing to the bank balance
+    const verifiedInbounds = incomes.filter(isBankSubmitted);
     const totalInbounds = verifiedInbounds.reduce((sum, inc) => sum + (inc.amount || 0), 0);
 
     // Outbound withdrawals from bank (paidBy === 'bank')
@@ -144,7 +160,7 @@ export function BankPage() {
   // Amount to be deposited: cash incomes that are not yet submitted to the bank
   const amountToBeDeposited = React.useMemo(() => {
     return incomes
-      .filter(inc => inc.submittedToBank === false)
+      .filter(inc => !isBankSubmitted(inc))
       .reduce((sum, inc) => sum + (inc.amount || 0), 0);
   }, [incomes]);
 
@@ -154,7 +170,7 @@ export function BankPage() {
   // Bank passbook ledger: compiled list of all active bank transactions
   const bankLedger = React.useMemo(() => {
     const inbound = incomes
-      .filter(inc => inc.submittedToBank !== false)
+      .filter(isBankSubmitted)
       .map(inc => ({
         id: inc.id,
         type: 'inbound' as const,
@@ -196,21 +212,37 @@ export function BankPage() {
   // Income records pending deposit
   const pendingDeposits = React.useMemo(() => {
     return incomes
-      .filter(inc => inc.submittedToBank === false)
+      .filter(inc => !isBankSubmitted(inc))
       .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   }, [incomes]);
 
+  const totalShares = React.useMemo(
+    () => members.reduce((sum, m) => sum + (Number(m.shares) || 0), 0),
+    [members]
+  );
+
+  const equityHolders = React.useMemo(
+    () =>
+      members
+        .filter(m => (Number(m.shares) || 0) > 0)
+        .sort((a, b) => (Number(b.shares) || 0) - (Number(a.shares) || 0)),
+    [members]
+  );
+
   const handleConfirmDeposit = async (incomeId: string, amount: number, source: string) => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can confirm deposit verification.");
+      toast.error("Permission Denied: Only administrators can confirm deposit verification.");
       return;
     }
+    const attr = getUserAttribution();
     setDepositingId(incomeId);
     try {
       await updateDoc(doc(db, 'incomes', incomeId), {
         submittedToBank: true,
         updatedAt: Date.now(),
-        updatedByName: user?.displayName || user?.email || "Admin"
+        updatedBy: attr.userId,
+        updatedByName: attr.userName,
+        updatedByDevice: attr.device
       });
       toast.success(`Successfully deposited ₹${amount.toLocaleString()} (${source}) to Bank!`);
     } catch (error) {
@@ -228,9 +260,9 @@ export function BankPage() {
         setEditSource(match.source || '');
         setEditAmount(String(match.amount || 0));
         setEditCategory(match.category || 'General');
-        setEditDate(match.date || new Date().toISOString().split('T')[0]);
+        setEditDate(match.date || getLocalDateString());
         setEditNotes(match.notes || '');
-        setEditSubmittedToBank(match.submittedToBank !== false);
+        setEditSubmittedToBank(isBankSubmitted(match));
       }
     } else {
       const match = expenses.find(item => item.id === id);
@@ -239,8 +271,8 @@ export function BankPage() {
         setEditSource(match.description || '');
         setEditAmount(String(match.amount || 0));
         setEditCategory(match.category || 'General');
-        setEditDate(match.date || new Date().toISOString().split('T')[0]);
-        setEditNotes(match.notes || '');
+        setEditDate(match.date || getLocalDateString());
+        setEditNotes('');
         setEditPaidBy(match.paidBy || 'bank');
       }
     }
@@ -248,7 +280,7 @@ export function BankPage() {
 
   const handleSaveEdit = async () => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can edit bank ledger transactions.");
+      toast.error("Permission Denied: Only administrators can edit bank ledger transactions.");
       return;
     }
     if (!editingItem) return;
@@ -262,6 +294,8 @@ export function BankPage() {
         return;
       }
 
+      const attr = getUserAttribution();
+
       if (editingItem.type === 'inbound') {
         const updatePayload = {
           source: editSource,
@@ -271,8 +305,9 @@ export function BankPage() {
           notes: editNotes,
           submittedToBank: editSubmittedToBank,
           updatedAt: Date.now(),
-          updatedBy: user?.uid || "Admin",
-          updatedByName: user?.displayName || user?.email || "Admin"
+          updatedBy: attr.userId,
+          updatedByName: attr.userName,
+          updatedByDevice: attr.device
         };
         await updateDoc(doc(db, 'incomes', editingItem.id), updatePayload);
         toast.success(`Successfully updated Inbound income "${editSource}"`);
@@ -282,11 +317,11 @@ export function BankPage() {
           amount: parsedAmount,
           category: editCategory,
           date: editDate,
-          notes: editNotes,
           paidBy: editPaidBy,
           updatedAt: Date.now(),
-          updatedBy: user?.uid || "Admin",
-          updatedByName: user?.displayName || user?.email || "Admin"
+          updatedBy: attr.userId,
+          updatedByName: attr.userName,
+          updatedByDevice: attr.device
         };
         await updateDoc(doc(db, 'expenses', editingItem.id), updatePayload);
         toast.success(`Successfully updated Outbound expense "${editSource}"`);
@@ -620,7 +655,7 @@ export function BankPage() {
                         className={cn(
                           "transition-all duration-200 border-l-4 shrink-0",
                           isRowExpanded 
-                            ? "bg-secondary/15 border-indigo-505 shadow-sm" 
+                            ? "bg-secondary/15 border-indigo-500 shadow-sm" 
                             : "hover:bg-secondary/10 border-transparent"
                         )}
                       >
@@ -714,7 +749,7 @@ export function BankPage() {
                                     <span className="text-[10px] uppercase tracking-wider font-extrabold text-muted-foreground block mb-0.5">Authorized Sign-off</span>
                                     <span className="text-xs font-semibold text-foreground block">
                                       Created by: <b className="font-bold">{tx.createdByName || 'System'}</b>
-                                      {tx.createdAt && ` on ${new Date(tx.createdAt).toLocaleDateString()}`}
+                                      {getTimeMs(tx.createdAt) > 0 && ` on ${new Date(getTimeMs(tx.createdAt)).toLocaleDateString()}`}
                                     </span>
                                   </div>
                                   {tx.updatedByName && (
@@ -722,7 +757,7 @@ export function BankPage() {
                                       <span className="text-[10px] uppercase tracking-wider font-extrabold text-muted-foreground block mb-0.5">Last Modification Audit</span>
                                       <span className="text-xs font-semibold text-foreground block">
                                         Edited by: <b className="font-bold">{tx.updatedByName}</b>
-                                        {tx.updatedAt && ` on ${new Date(tx.updatedAt).toLocaleDateString()}`}
+                                        {getTimeMs(tx.updatedAt) > 0 && ` on ${new Date(getTimeMs(tx.updatedAt)).toLocaleDateString()}`}
                                       </span>
                                     </div>
                                   )}
@@ -737,12 +772,12 @@ export function BankPage() {
                                 </div>
                               </div>
 
-                              {/* Pristine Share Sales Equity Capitalization Details */}
-                              {tx.type === 'inbound' && (tx.amount === 10000 || tx.description.toLowerCase().includes('share') || tx.notes?.toLowerCase().includes('share') || tx.category === 'Sales') && (
+                              {/* Dynamic Share Capitalization Breakdown */}
+                              {tx.type === 'inbound' && totalShares > 0 && (tx.description.toLowerCase().includes('share') || tx.notes?.toLowerCase().includes('share') || tx.category === 'Sales') && (
                                 <div className="pt-3 border-t border-border/30 space-y-2">
                                   <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider font-extrabold text-indigo-400">
                                     <Sparkles className="w-3.5 h-3.5" />
-                                    <span>Pristine Share Equity Capitalization (100% Alignment - ₹10,000)</span>
+                                    <span>Share Equity Capitalization ({totalShares} Shares — ₹{(totalShares * sharePrice).toLocaleString()})</span>
                                   </div>
                                   <div className="overflow-x-auto rounded-xl border border-indigo-500/20 bg-indigo-500/5 p-1">
                                     <table className="w-full text-left text-[11px] font-sans">
@@ -755,36 +790,24 @@ export function BankPage() {
                                         </tr>
                                       </thead>
                                       <tbody className="divide-y divide-indigo-500/5 bg-background/40 font-medium">
-                                        {[
-                                          { name: "Menoka Kumari", shares: 10, pct: "10.00%", amount: 1000 },
-                                          { name: "Vishal Singh", shares: 10, pct: "10.00%", amount: 1000 },
-                                          { name: "Ritam Choudhury", shares: 10, pct: "10.00%", amount: 1000 },
-                                          { name: "Rohit Sharma", shares: 10, pct: "10.00%", amount: 1000 },
-                                          { name: "Rumi Begum", shares: 10, pct: "10.00%", amount: 1000 },
-                                          { name: "Dipali Borthakur", shares: 10, pct: "10.00%", amount: 1000 },
-                                          { name: "Pradip Boruah", shares: 7, pct: "7.00%", amount: 700 },
-                                          { name: "Aryan Konwar", shares: 7, pct: "7.00%", amount: 700 },
-                                          { name: "Putlu Bhumiz", shares: 7, pct: "7.00%", amount: 700 },
-                                          { name: "Amar Nath Pandit", shares: 7, pct: "7.00%", amount: 700 },
-                                          { name: "Mosumi Rautiya", shares: 2, pct: "2.00%", amount: 200 },
-                                          { name: "Mohima Boraik", shares: 2, pct: "2.00%", amount: 200 },
-                                          { name: "Shima Nayak", shares: 2, pct: "2.00%", amount: 200 },
-                                          { name: "Dipok Murah", shares: 2, pct: "2.00%", amount: 200 },
-                                          { name: "John Pator", shares: 2, pct: "2.00%", amount: 200 },
-                                          { name: "Malti Moneswar", shares: 2, pct: "2.00%", amount: 200 },
-                                        ].map((row, idx) => (
-                                          <tr key={idx} className="hover:bg-indigo-500/10 transition-colors">
-                                            <td className="px-3 py-1.5 font-bold text-foreground">{row.name}</td>
-                                            <td className="px-3 py-1.5 text-center font-mono text-muted-foreground">{row.shares}</td>
-                                            <td className="px-3 py-1.5 text-center font-mono text-muted-foreground">{row.pct}</td>
-                                            <td className="px-3 py-1.5 text-right font-mono text-emerald-500 font-extrabold">₹{row.amount.toLocaleString()}</td>
-                                          </tr>
-                                        ))}
+                                        {equityHolders.map((member) => {
+                                          const mShares = Number(member.shares) || 0;
+                                          const pct = totalShares > 0 ? ((mShares / totalShares) * 100).toFixed(2) : '0.00';
+                                          const val = mShares * sharePrice;
+                                          return (
+                                            <tr key={member.id} className="hover:bg-indigo-500/10 transition-colors">
+                                              <td className="px-3 py-1.5 font-bold text-foreground">{member.name}</td>
+                                              <td className="px-3 py-1.5 text-center font-mono text-muted-foreground">{mShares}</td>
+                                              <td className="px-3 py-1.5 text-center font-mono text-muted-foreground">{pct}%</td>
+                                              <td className="px-3 py-1.5 text-right font-mono text-emerald-500 font-extrabold">₹{val.toLocaleString()}</td>
+                                            </tr>
+                                          );
+                                        })}
                                         <tr className="bg-indigo-500/15 font-black text-foreground border-t border-indigo-500/25">
                                           <td className="px-3 py-2 text-indigo-400">TOTAL</td>
-                                          <td className="px-3 py-2 text-center font-mono">100</td>
+                                          <td className="px-3 py-2 text-center font-mono">{totalShares}</td>
                                           <td className="px-3 py-2 text-center font-mono">100%</td>
-                                          <td className="px-3 py-2 text-right font-mono text-emerald-500">₹10,000</td>
+                                          <td className="px-3 py-2 text-right font-mono text-emerald-500">₹{(totalShares * sharePrice).toLocaleString()}</td>
                                         </tr>
                                       </tbody>
                                     </table>
@@ -908,7 +931,7 @@ export function BankPage() {
         <DialogContent className="sm:max-w-[460px] bg-card border-none text-foreground shadow-2xl">
           <DialogHeader>
             <DialogTitle className="text-lg font-bold flex items-center gap-2">
-              <Pencil className="w-5 h-5 text-indigo-505 animate-pulse" />
+              <Pencil className="w-5 h-5 text-indigo-500 animate-pulse" />
               Edit {editingItem?.type === 'inbound' ? 'Inbound Deposit' : 'Outbound Expense'}
             </DialogTitle>
             <DialogDescription className="text-xs leading-relaxed text-muted-foreground">
@@ -1007,16 +1030,18 @@ export function BankPage() {
               </div>
             )}
 
-            {/* Notes */}
-            <div className="space-y-1.5">
-              <Label className="text-xs font-extrabold text-foreground font-sans">Audit / Transaction Notes</Label>
-              <Textarea 
-                value={editNotes} 
-                onChange={(e) => setEditNotes(e.target.value)} 
-                placeholder="Add audit trailing remarks or details."
-                className="bg-muted/10 border-border/60 focus:border-indigo-500 min-h-[70px] text-xs leading-relaxed"
-              />
-            </div>
+            {/* Notes (Inbound incomes only) */}
+            {editingItem?.type === 'inbound' && (
+              <div className="space-y-1.5">
+                <Label className="text-xs font-extrabold text-foreground font-sans">Audit / Transaction Notes</Label>
+                <Textarea 
+                  value={editNotes} 
+                  onChange={(e) => setEditNotes(e.target.value)} 
+                  placeholder="Add audit trailing remarks or details."
+                  className="bg-muted/10 border-border/60 focus:border-indigo-500 min-h-[70px] text-xs leading-relaxed"
+                />
+              </div>
+            )}
           </div>
 
           <DialogFooter className="gap-2 sm:gap-0 border-t border-border/40 pt-4 flex items-center justify-end font-sans">

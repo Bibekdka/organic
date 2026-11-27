@@ -9,8 +9,7 @@ import {
   Loader2,
   CheckCircle2,
   PiggyBank,
-  Pencil,
-  Sparkles
+  Pencil
 } from 'lucide-react';
 import { 
   PieChart, 
@@ -38,13 +37,14 @@ import {
   SelectValue 
 } from '@/components/ui/select';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { collection, onSnapshot, addDoc, serverTimestamp, doc, updateDoc, increment } from 'firebase/firestore';
-import { db, auth } from '@/lib/firebase';
+import { collection, onSnapshot, addDoc, serverTimestamp, doc, updateDoc, setDoc, increment } from 'firebase/firestore';
+import { db } from '@/lib/firebase';
 import { Member, ShareTransaction, AppSettings, OnboardingRecord } from '@/types';
 import { handleFirestoreError, OperationType } from '@/lib/firestore-errors';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
-import { cn } from '@/lib/utils';
+import { cn, getUserAttribution } from '@/lib/utils';
+import { isAdminUser, getLocalDateString, getTimeMs } from '@/lib/admin';
 import { 
   Table, 
   TableBody, 
@@ -58,7 +58,7 @@ const COLORS = ['#4f46e5', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899'
 
 export function SharesPage() {
   const { user } = useAuthStore();
-  const isAdmin = user?.email === 'bibekdeka97@gmail.com';
+  const isAdmin = isAdminUser(user);
   const [members, setMembers] = React.useState<Member[]>([]);
   const [transactions, setTransactions] = React.useState<ShareTransaction[]>([]);
   const [onboarding, setOnboarding] = React.useState<OnboardingRecord[]>([]);
@@ -73,11 +73,9 @@ export function SharesPage() {
   const [editSharesMember, setEditSharesMember] = React.useState<Member | null>(null);
   const [directSharesCount, setDirectSharesCount] = React.useState('');
 
-  // Direct Onboarding Shares Edit Form State
   const [isEditOnboardingSharesOpen, setIsEditOnboardingSharesOpen] = React.useState(false);
   const [editOnboardingRecord, setEditOnboardingRecord] = React.useState<OnboardingRecord | null>(null);
   const [onboardingSharesCount, setOnboardingSharesCount] = React.useState('');
-  const [isAligning, setIsAligning] = React.useState(false);
 
   // Buy & Sell Shares Form State
   const [isBuySellOpen, setIsBuySellOpen] = React.useState(false);
@@ -100,7 +98,7 @@ export function SharesPage() {
 
     const unsubTrans = onSnapshot(collection(db, 'share_transactions'), (snapshot) => {
       setTransactions(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as ShareTransaction))
-        .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)));
+        .sort((a, b) => getTimeMs(b.createdAt) - getTimeMs(a.createdAt)));
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'share_transactions'));
 
     const unsubSettings = onSnapshot(doc(db, 'settings', 'global'), (snapshot) => {
@@ -110,11 +108,19 @@ export function SharesPage() {
         setSettings({ id: 'global', sharePrice: 10, updatedAt: Date.now() });
       }
       setLoading(false);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'settings/global'));
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, 'settings/global');
+      setLoading(false);
+    });
 
-    const unsubOnboarding = onSnapshot(collection(db, 'onboarding'), (snapshot) => {
-      setOnboarding(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as OnboardingRecord)));
-    }, (error) => handleFirestoreError(error, OperationType.LIST, 'onboarding'));
+    let unsubOnboarding = () => {};
+    if (isAdmin) {
+      unsubOnboarding = onSnapshot(collection(db, 'onboarding'), (snapshot) => {
+        setOnboarding(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as OnboardingRecord)));
+      }, (error) => handleFirestoreError(error, OperationType.LIST, 'onboarding'));
+    } else {
+      setOnboarding([]);
+    }
 
     return () => {
       unsubMem();
@@ -122,7 +128,7 @@ export function SharesPage() {
       unsubSettings();
       unsubOnboarding();
     };
-  }, []);
+  }, [isAdmin]);
 
   const shareData = React.useMemo(() => {
     return members
@@ -141,18 +147,19 @@ export function SharesPage() {
 
   const handleUpdatePrice = async () => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
+      toast.error("Permission Denied: Only administrators can perform this action");
       return;
     }
     const price = parseFloat(newSharePrice);
     if (isNaN(price) || price <= 0) return;
     setIsSubmitting(true);
+    const attr = getUserAttribution();
     try {
-      await updateDoc(doc(db, 'settings', 'global'), {
+      await setDoc(doc(db, 'settings', 'global'), {
         sharePrice: price,
         updatedAt: Date.now(),
-        updatedByName: auth.currentUser?.displayName || auth.currentUser?.email?.split('@')[0] || 'Unknown'
-      });
+        updatedByName: attr.userName
+      }, { merge: true });
       toast.success('Share price updated');
       setIsPriceOpen(false);
     } catch (error) {
@@ -164,15 +171,21 @@ export function SharesPage() {
 
   const handleUpdateShares = async () => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
+      toast.error("Permission Denied: Only administrators can perform this action");
       return;
     }
     if (!selectedMemberId || !changeAmount || parseFloat(changeAmount) <= 0) return;
     
-    setIsSubmitting(true);
     const member = members.find(m => m.id === selectedMemberId);
     if (!member) return;
 
+    const attr = getUserAttribution();
+    if (!attr.userId) {
+      toast.error("You must be signed in to perform this action");
+      return;
+    }
+
+    setIsSubmitting(true);
     const amount = parseFloat(changeAmount);
     const finalChange = changeType === 'add' ? amount : -amount;
     const newTotal = (member.shares || 0) + finalChange;
@@ -184,12 +197,14 @@ export function SharesPage() {
     }
 
     try {
-      // 1. Update Member
       await updateDoc(doc(db, 'members', selectedMemberId), {
-        shares: increment(finalChange)
+        shares: increment(finalChange),
+        updatedAt: serverTimestamp(),
+        updatedBy: attr.userId,
+        updatedByName: attr.userName,
+        updatedByDevice: attr.device
       });
 
-      // 2. Log Transaction
       await addDoc(collection(db, 'share_transactions'), {
         memberId: selectedMemberId,
         memberName: member.name,
@@ -198,7 +213,8 @@ export function SharesPage() {
         change: finalChange,
         reason: reason || (changeType === 'add' ? 'Share Issuance' : 'Share Buyback'),
         createdAt: serverTimestamp(),
-        createdByName: auth.currentUser?.displayName || auth.currentUser?.email?.split('@')[0] || 'Unknown'
+        createdBy: attr.userId,
+        createdByName: attr.userName
       });
 
       toast.success(`Successfully updated shares for ${member.name}`);
@@ -214,18 +230,21 @@ export function SharesPage() {
 
   const handleBuySellShares = async () => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
+      toast.error("Permission Denied: Only administrators can perform this action");
       return;
     }
     if (!buySellMemberId || !buySellAmount || parseFloat(buySellAmount) <= 0) return;
     
-    setIsSubmitting(true);
     const member = members.find(m => m.id === buySellMemberId);
-    if (!member) {
-      setIsSubmitting(false);
+    if (!member) return;
+
+    const attr = getUserAttribution();
+    if (!attr.userId) {
+      toast.error("You must be signed in to perform this action");
       return;
     }
 
+    setIsSubmitting(true);
     const amount = parseFloat(buySellAmount);
     const finalChange = buySellType === 'buy' ? amount : -amount;
     const newTotal = (member.shares || 0) + finalChange;
@@ -237,12 +256,14 @@ export function SharesPage() {
     }
 
     try {
-      // 1. Update Member
       await updateDoc(doc(db, 'members', buySellMemberId), {
-        shares: increment(finalChange)
+        shares: increment(finalChange),
+        updatedAt: serverTimestamp(),
+        updatedBy: attr.userId,
+        updatedByName: attr.userName,
+        updatedByDevice: attr.device
       });
 
-      // 2. Log Transaction
       await addDoc(collection(db, 'share_transactions'), {
         memberId: buySellMemberId,
         memberName: member.name,
@@ -251,27 +272,29 @@ export function SharesPage() {
         change: finalChange,
         reason: buySellType === 'buy' ? 'Member Share Purchase' : 'Member Share Buyback',
         createdAt: serverTimestamp(),
-        createdByName: auth.currentUser?.displayName || auth.currentUser?.email?.split('@')[0] || 'Unknown'
+        createdBy: attr.userId,
+        createdByName: attr.userName
       });
 
-      // 3. Keep Income/Expense ledger in sync for financial reports and profit calculations
+      const todayStr = getLocalDateString();
       if (buySellType === 'buy') {
         await addDoc(collection(db, 'incomes'), {
           source: `Share Purchase: ${member.name}`,
           amount: amount * sharePrice,
           category: 'Sales',
-          date: new Date().toISOString().split('T')[0],
+          date: todayStr,
           notes: `Member Share Purchase of ${amount} units @ ₹${sharePrice}/unit`,
+          submittedToBank: true,
           createdAt: Date.now(),
-          createdBy: auth.currentUser?.uid || 'Unknown',
-          createdByName: auth.currentUser?.displayName || auth.currentUser?.email?.split('@')[0] || 'Unknown',
-          createdByDevice: 'Web Browser'
+          createdBy: attr.userId,
+          createdByName: attr.userName,
+          createdByDevice: attr.device
         });
       } else {
         await addDoc(collection(db, 'expenses'), {
           description: `Share Buyback: Refund to ${member.name}`,
           amount: amount * sharePrice,
-          date: new Date().toISOString().split('T')[0],
+          date: todayStr,
           category: 'Settlement',
           paidBy: buySellMemberId,
           splitType: 'custom',
@@ -282,8 +305,9 @@ export function SharesPage() {
             }
           ],
           createdAt: serverTimestamp(),
-          createdByName: auth.currentUser?.displayName || auth.currentUser?.email?.split('@')[0] || 'System',
-          createdByEmail: auth.currentUser?.email || '',
+          createdBy: attr.userId,
+          createdByName: attr.userName,
+          createdByDevice: attr.device,
           isRecurring: false
         });
       }
@@ -304,7 +328,7 @@ export function SharesPage() {
 
   const handleEditMemberShares = async () => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
+      toast.error("Permission Denied: Only administrators can perform this action");
       return;
     }
     if (!editSharesMember || !directSharesCount) return;
@@ -313,18 +337,25 @@ export function SharesPage() {
       toast.error("Invalid share units");
       return;
     }
+    const attr = getUserAttribution();
+    if (!attr.userId) {
+      toast.error("You must be signed in to perform this action");
+      return;
+    }
     setIsSubmitting(true);
     try {
       const oldShares = editSharesMember.shares || 0;
       const finalChange = newShares - oldShares;
 
-      // Update Member
       await updateDoc(doc(db, 'members', editSharesMember.id), {
-        shares: newShares
+        shares: newShares,
+        updatedAt: serverTimestamp(),
+        updatedBy: attr.userId,
+        updatedByName: attr.userName,
+        updatedByDevice: attr.device
       });
 
       if (finalChange !== 0) {
-        // Log transaction
         await addDoc(collection(db, 'share_transactions'), {
           memberId: editSharesMember.id,
           memberName: editSharesMember.name,
@@ -333,7 +364,8 @@ export function SharesPage() {
           change: finalChange,
           reason: 'Direct Share Balance Edit (Correction)',
           createdAt: serverTimestamp(),
-          createdByName: auth.currentUser?.displayName || auth.currentUser?.email?.split('@')[0] || 'Unknown'
+          createdBy: attr.userId,
+          createdByName: attr.userName
         });
       }
 
@@ -348,7 +380,7 @@ export function SharesPage() {
 
   const handleEditOnboardingShares = async () => {
     if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
+      toast.error("Permission Denied: Only administrators can perform this action");
       return;
     }
     if (!editOnboardingRecord || !onboardingSharesCount) return;
@@ -357,10 +389,14 @@ export function SharesPage() {
       toast.error("Invalid share units");
       return;
     }
+    const attr = getUserAttribution();
     setIsSubmitting(true);
     try {
       await updateDoc(doc(db, 'onboarding', editOnboardingRecord.id), {
-        shares: newShares
+        shares: newShares,
+        updatedAt: serverTimestamp(),
+        updatedByName: attr.userName,
+        updatedByDevice: attr.device
       });
       toast.success(`Shares updated directly for candidate ${editOnboardingRecord.name}`);
       setIsEditOnboardingSharesOpen(false);
@@ -368,92 +404,6 @@ export function SharesPage() {
       handleFirestoreError(error, OperationType.UPDATE, `onboarding/${editOnboardingRecord.id}`);
     } finally {
       setIsSubmitting(false);
-    }
-  };
-
-  const handleAutoAlignShares = async () => {
-    if (!isAdmin) {
-      toast.error("Permission Denied: Only bibekdeka97@gmail.com can perform this action");
-      return;
-    }
-
-    const cleanSharesData: { [key: string]: number } = {
-      "menoka kumari": 10,
-      "vishal singh": 10,
-      "ritam choudhury": 10,
-      "rohit sharma": 10,
-      "rumi begum": 10,
-      "dipali borthakur": 10,
-      "pradip boruah": 7,
-      "aryan konwar": 7,
-      "putlu bhumiz": 7,
-      "amar nath pandit": 7,
-      "mosumi rautiya": 2,
-      "mohima boraik": 2,
-      "shima nayak": 2,
-      "dipok murah": 2,
-      "john pator": 2,
-      "malti moneswar": 2,
-    };
-
-    setIsAligning(true);
-    let memberUpdatesCount = 0;
-    let onboardingUpdatesCount = 0;
-
-    try {
-      // 1. Process members
-      for (const m of members) {
-        const nameKey = m.name.toLowerCase().trim();
-        if (cleanSharesData[nameKey] !== undefined) {
-          const targetShares = cleanSharesData[nameKey];
-          if (m.shares !== targetShares) {
-            const oldShares = m.shares || 0;
-            const finalChange = targetShares - oldShares;
-
-            await updateDoc(doc(db, 'members', m.id), {
-              shares: targetShares
-            });
-
-            await addDoc(collection(db, 'share_transactions'), {
-              memberId: m.id,
-              memberName: m.name,
-              previousUnits: oldShares,
-              newUnits: targetShares,
-              change: finalChange,
-              reason: 'Automatic Share Correction (Spreadsheet Import Alignment)',
-              createdAt: serverTimestamp(),
-              createdByName: auth.currentUser?.displayName || auth.currentUser?.email?.split('@')[0] || 'System'
-            });
-
-            memberUpdatesCount++;
-          }
-        }
-      }
-
-      // 2. Process onboarding
-      for (const o of onboarding) {
-        const nameKey = o.name.toLowerCase().trim();
-        if (cleanSharesData[nameKey] !== undefined) {
-          const targetShares = cleanSharesData[nameKey];
-          if (o.shares !== targetShares) {
-            await updateDoc(doc(db, 'onboarding', o.id), {
-              shares: targetShares
-            });
-            onboardingUpdatesCount++;
-          }
-        }
-      }
-
-      const totalUpdates = memberUpdatesCount + onboardingUpdatesCount;
-      if (totalUpdates > 0) {
-        toast.success(`Success! Aligned ${memberUpdatesCount} active members and ${onboardingUpdatesCount} onboarding candidates to match the pristine ₹10,000 / 100 shares sheet!`);
-      } else {
-        toast.info("Database shares are already perfectly aligned with your clean spreadsheet (100 shares total). No changes needed!");
-      }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, 'shares/bulk-align');
-    } finally {
-      setIsAligning(false);
     }
   };
 
@@ -485,7 +435,7 @@ export function SharesPage() {
           </div>
         </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-6">
+      <div className={cn("grid grid-cols-1 md:grid-cols-2 gap-6", isAdmin ? "lg:grid-cols-5" : "lg:grid-cols-4")}>
         <Card className="border-none shadow-md bg-card/50">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground uppercase tracking-widest">Total Issued</CardTitle>
@@ -510,23 +460,25 @@ export function SharesPage() {
           </CardContent>
         </Card>
 
-        <Card 
-          onClick={() => setIsProjectedOpen(true)}
-          className="border-none shadow-md bg-card/50 text-foreground cursor-pointer transition-all duration-200 hover:scale-[1.02] hover:bg-card/75 active:scale-95"
-        >
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground uppercase tracking-widest">Expected Share Sale</CardTitle>
-          </CardHeader>
-          <CardContent>
-             <div className="flex items-center gap-3">
-                <PiggyBank className="w-8 h-8 text-indigo-500" />
-                <div>
-                   <p className="text-2xl font-black text-foreground">₹{expectedShareSale.toLocaleString()}</p>
-                   <p className="text-[10px] text-muted-foreground font-mono font-medium">{totalOnboardingShares} Shares in Queue</p>
-                </div>
-             </div>
-          </CardContent>
-        </Card>
+        {isAdmin && (
+          <Card 
+            onClick={() => setIsProjectedOpen(true)}
+            className="border-none shadow-md bg-card/50 text-foreground cursor-pointer transition-all duration-200 hover:scale-[1.02] hover:bg-card/75 active:scale-95"
+          >
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm font-medium text-muted-foreground uppercase tracking-widest">Expected Share Sale</CardTitle>
+            </CardHeader>
+            <CardContent>
+               <div className="flex items-center gap-3">
+                  <PiggyBank className="w-8 h-8 text-indigo-500" />
+                  <div>
+                     <p className="text-2xl font-black text-foreground">₹{expectedShareSale.toLocaleString()}</p>
+                     <p className="text-[10px] text-muted-foreground font-mono font-medium">{totalOnboardingShares} Shares in Queue</p>
+                  </div>
+               </div>
+            </CardContent>
+          </Card>
+        )}
 
         <Card className="border-none shadow-md bg-card/50 text-foreground">
           <CardHeader className="pb-2">
@@ -557,28 +509,6 @@ export function SharesPage() {
           <CardHeader>
             <CardTitle className="text-lg">Shareholder Registry</CardTitle>
             <CardDescription>Current share price: ₹{sharePrice} / share</CardDescription>
-            {isAdmin && (
-              <div id="repair-shares-alert" className="bg-amber-500/5 border border-amber-500/20 p-4 rounded-xl text-xs text-amber-500 mt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 font-semibold leading-relaxed">
-                <div className="flex-1">
-                  <h4 className="font-bold flex items-center gap-1.5 text-amber-500 mb-0.5">
-                    <Sparkles className="w-3.5 h-3.5" /> Spreadsheet Copy-Paste Repair Tool
-                  </h4>
-                  <p className="text-muted-foreground text-[11px] font-medium max-w-2xl">
-                    Has Excel/Google Sheets merged values (e.g., combining Pradip Boruah's 7 shares and 7% into <b>77</b>, or Menoka Kumari's 10 shares and 10% into <b>1010</b>, blowing up the group balance)? Select this utility to instantly align and repair all active ledger entries back to the clean 100 shares / ₹10,000 layout!
-                  </p>
-                </div>
-                <Button 
-                  onClick={handleAutoAlignShares} 
-                  disabled={isAligning} 
-                  size="sm"
-                  variant="outline"
-                  className="border-amber-500/35 hover:bg-amber-500/10 text-amber-500 font-bold shrink-0 self-start sm:self-center h-8 gap-1.5 bg-amber-500/5"
-                >
-                  {isAligning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                  Repair Merged Values
-                </Button>
-              </div>
-            )}
           </CardHeader>
           <CardContent className="p-0 sm:p-6">
             {/* Desktop View Table */}
@@ -599,7 +529,7 @@ export function SharesPage() {
                       <TableCell className="font-bold">{m.name}</TableCell>
                       <TableCell className="text-right font-mono">{m.shares}</TableCell>
                       <TableCell className="text-right">
-                        {((m.shares / totalShares) * 100).toFixed(2)}%
+                        {totalShares > 0 ? ((m.shares / totalShares) * 100).toFixed(2) : '0.00'}%
                       </TableCell>
                       <TableCell className="text-right font-black text-emerald-600">
                         ₹{(m.shares * sharePrice).toLocaleString()}
@@ -648,7 +578,7 @@ export function SharesPage() {
                   <div className="flex items-center justify-between">
                     <div>
                       <p className="text-sm font-bold text-foreground">{m.name}</p>
-                      <p className="text-[10px] text-muted-foreground uppercase">{m.shares} Units • {((m.shares / totalShares) * 100).toFixed(1)}%</p>
+                      <p className="text-[10px] text-muted-foreground uppercase">{m.shares} Units • {totalShares > 0 ? ((m.shares / totalShares) * 100).toFixed(1) : '0.0'}%</p>
                     </div>
                     <div className="text-right">
                       <p className="text-sm font-black text-emerald-600">₹{(m.shares * sharePrice).toLocaleString()}</p>
@@ -735,7 +665,7 @@ export function SharesPage() {
                            <div className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: COLORS[i % COLORS.length] }} />
                            <span className="truncate text-foreground font-medium">{m.name}</span>
                         </div>
-                        <span className="font-bold text-foreground">{((m.shares / totalShares) * 100).toFixed(1)}%</span>
+                        <span className="font-bold text-foreground">{totalShares > 0 ? ((m.shares / totalShares) * 100).toFixed(1) : '0.0'}%</span>
                      </div>
                   ))}
                </div>
@@ -759,7 +689,10 @@ export function SharesPage() {
                               <p className="text-xs font-bold text-foreground">{(t as any).memberName}</p>
                               <div className="flex flex-col items-end">
                                  <p className="text-[10px] text-muted-foreground">
-                                    {t.createdAt?.toDate ? t.createdAt.toDate().toLocaleDateString() : 'Just now'}
+                                    {(() => {
+                                      const ms = getTimeMs(t.createdAt);
+                                      return ms ? new Date(ms).toLocaleDateString() : 'Just now';
+                                    })()}
                                  </p>
                                  {(t as any).createdByName && (
                                     <p className="text-[8px] text-primary font-black uppercase italic leading-none mt-0.5">By {(t as any).createdByName}</p>

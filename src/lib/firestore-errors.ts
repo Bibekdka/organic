@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import { auth } from './firebase';
 
 export enum OperationType {
